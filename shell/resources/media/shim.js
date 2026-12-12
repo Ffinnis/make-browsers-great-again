@@ -168,6 +168,31 @@
     return nativeIsTypeSupported.call(MS, type);
   }
 
+  var youtube = /^https?:\/\/(?:[\w-]+\.)*youtube(?:-nocookie)?\.com(?::\d+)?$/i.test(G.origin) &&
+    nativeSupports('video/webm; codecs="vp9"');
+  var preferVP9 = false;
+  if (youtube && G.navigator.mediaCapabilities) {
+    var efficient = function (contentType) {
+      return G.navigator.mediaCapabilities.decodingInfo({
+        type: 'media-source',
+        video: { contentType: contentType, width: 1920, height: 1080, bitrate: 5000000, framerate: 30 },
+      }).then(function (info) {
+        return info.supported && info.powerEfficient;
+      });
+    };
+    Promise.all([efficient('video/webm; codecs="vp09.00.41.08"'), efficient('video/mp4; codecs="av01.0.08M.08"')])
+      .then(function (results) {
+        preferVP9 = results[0] && !results[1];
+      }, function () {});
+  }
+
+  function avoidSoftwareVideo(type) {
+    var t = youtube && parse(type);
+    return t && t.codecs.some(function (c) {
+      return isAvc(c) || (preferVP9 && /^av01(\.|$)/i.test(c));
+    });
+  }
+
   function convertible(type) {
     if (broken || typeof NativeWorker !== 'function' || typeof G.WebAssembly !== 'object' ||
         typeof G.VideoDecoder !== 'function') {
@@ -196,12 +221,15 @@
 
   hook(MS, 'isTypeSupported', function (original) {
     return function (self, args) {
-      return original.apply(self, args) || convertible(args[0]);
+      return !avoidSoftwareVideo(args[0]) && (original.apply(self, args) || convertible(args[0]));
     };
   });
 
   hook(Media ? Media.prototype : {}, 'canPlayType', function (original) {
     return function (self, args) {
+      if (avoidSoftwareVideo(args[0])) {
+        return '';
+      }
       var answer = original.apply(self, args);
       if (answer || !convertible(args[0])) {
         return answer;
@@ -239,6 +267,12 @@
         var answer = original.apply(self, args);
         var mapped;
         try {
+          var config = args[0];
+          if (config && !config.keySystemConfiguration && config.video && avoidSoftwareVideo(config.video.contentType)) {
+            return answer.then(function (info) {
+              return Object.assign({}, info, { supported: false, smooth: false, powerEfficient: false });
+            });
+          }
           mapped = mapConfig(args[0]);
         } catch (e) {}
         if (!mapped) {

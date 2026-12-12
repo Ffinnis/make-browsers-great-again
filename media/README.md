@@ -32,6 +32,14 @@ the engine picks at launch and sends with the converter
 of their own there); the engine answers worker requests for it with
 worker.js and no CSP of its own.
 
+On YouTube and its privacy-enhanced embeds, the shim leaves H.264 out of
+codec support checks when the engine plays VP9 in WebM. Otherwise the
+player can pick a stream that MBGA has to re-encode before it can show
+the next frame after a seek. The shim also checks Chromium's reported
+power efficiency for 1080p VP9 and AV1. When only VP9 is efficient, it
+leaves AV1 in MP4 out of those checks too. AAC stays available for live
+streams. The converter still handles H.264 appended directly.
+
 Fragments keep the input's track IDs, timescales and timestamps, and the
 init segment keeps everything but the sample entries, edit lists included,
 so the engine lays the converted media on the same timeline as it would the
@@ -289,6 +297,9 @@ CPU seconds (renderer + GPU process) per 60 s of 720p converted, M1 Max:
 by VideoToolbox), the same as a native VP9 stream.
 
 ## Tests
+
+`node --test media/harness/codecs.test.js` checks the page's codec support
+queries with different combinations of hardware decoding support.
 
 ```sh
 cargo test --manifest-path media/Cargo.toml
