@@ -816,16 +816,32 @@ fn blocker_cancels_matching_requests_except_on_allowed_sites() {
         "||ads.example.net^\n||tracker.example.org^$third-party\nnews.example.com##.ad-slot\n",
     );
     let page = "https://news.example.com/story";
-    assert!(b.should_block("https://ads.example.net/banner.js", page, "script"));
-    assert!(b.should_block("https://tracker.example.org/p.gif", page, "image"));
-    assert!(!b.should_block("https://cdn.example.com/app.js", page, "script"));
+    assert!(b.should_block("https://ads.example.net/banner.js", page, page, "script", "GET"));
+    assert!(b.should_block("https://tracker.example.org/p.gif", page, page, "image", "GET"));
+    assert!(!b.should_block("https://cdn.example.com/app.js", page, page, "script", "GET"));
     assert!(b.page_script(page).contains(".ad-slot{display:none!important}"));
     b.allowed.insert("news.example.com".into());
-    assert!(!b.should_block("https://ads.example.net/banner.js", page, "script"));
+    assert!(!b.should_block("https://ads.example.net/banner.js", page, page, "script", "GET"));
     assert!(b.page_script(page).is_empty());
     b.allowed.clear();
     b.enabled = false;
-    assert!(!b.should_block("https://ads.example.net/banner.js", page, "script"));
+    assert!(!b.should_block("https://ads.example.net/banner.js", page, page, "script", "GET"));
+}
+
+#[test]
+fn blocker_matches_the_requesting_frame_and_method_but_allows_sites_by_page() {
+    let mut b =
+        blocker::Blocker::from_rules("||m.stripe.com^$domain=~stripe.network\n||tracker.example.org^$method=post\n");
+    let page = "https://shop.example/";
+    let frame = "https://m.stripe.network/inner.html";
+    let stripe = "https://m.stripe.com/6";
+    let tracker = "https://tracker.example.org/event";
+    assert!(b.should_block(stripe, page, page, "xmlhttprequest", "POST"));
+    assert!(!b.should_block(stripe, frame, page, "xmlhttprequest", "POST"));
+    assert!(!b.should_block(tracker, frame, page, "xmlhttprequest", "GET"));
+    assert!(b.should_block(tracker, frame, page, "xmlhttprequest", "POST"));
+    b.allowed.insert("shop.example".into());
+    assert!(!b.should_block(tracker, frame, page, "xmlhttprequest", "POST"));
 }
 
 #[test]
@@ -839,7 +855,8 @@ fn blocker_compiles_lists_once_and_loads_the_cache() {
     assert!(dir.join("engine.dat").exists());
     let mut cached = blocker::Blocker::new(true, []);
     assert!(cached.load_cached(&dir));
-    assert!(cached.should_block("https://ads.example.net/x.js", "https://a.com/", "script"));
+    let page = "https://a.com/";
+    assert!(cached.should_block("https://ads.example.net/x.js", page, page, "script", "GET"));
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -873,7 +890,14 @@ fn ad_settings_survive_a_restart() {
     assert!(!reopened.load_filters());
     reopened.set_block_ads(true);
     assert!(reopened.load_filters());
-    assert!(reopened.should_block("https://ads.example.net/a.js".into(), "https://b.com/".into(), "script".into()));
+    let page = "https://b.com/";
+    assert!(reopened.should_block(
+        "https://ads.example.net/a.js".into(),
+        page.into(),
+        page.into(),
+        "script".into(),
+        "GET".into()
+    ));
     let space = reopened.snapshot().spaces[0].id;
     let tab = reopened.open_tab(space, "https://example.com/b".into(), false).unwrap();
     assert!(reopened.tab(tab).unwrap().ads_allowed);
@@ -927,7 +951,8 @@ fn scriptlets_and_user_rules_come_from_the_filter_directory() {
     assert!(b.load(&dir), "user rules alone are enough");
     let script = b.page_script("https://news.example.com/");
     assert!(script.contains("mbgaFlag"), "{script}");
-    assert!(b.should_block("https://ads.example.net/a.js", "https://news.example.com/", "script"));
+    let page = "https://news.example.com/";
+    assert!(b.should_block("https://ads.example.net/a.js", page, page, "script", "GET"));
     assert!(!b.page_script("https://other.example.com/").contains("mbgaFlag"));
     let _ = fs::remove_dir_all(dir);
 }

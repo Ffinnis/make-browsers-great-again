@@ -344,29 +344,27 @@ enum FormScript {
     const token = '__MBGA_TOKEN__';
     const send = m => console.debug('__mbga_form:' + token + ':' + JSON.stringify(m));
     const shown = el => el.checkVisibility ? el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) : el.getClientRects().length > 0;
-    const usable = el => el instanceof HTMLInputElement && !el.disabled && !el.readOnly;
+    const labels = f => [f.name, f.id, f.placeholder, f.getAttribute('aria-label')].join(' ').replace(/([a-z])([A-Z])/g, '$1 $2');
+    const sensitive = /card|cvv|cvc|csc|security[\s_-]*code|expir|otp|2fa|one[\s_-]*time[\s_-]*code|(?:^|[^a-z])pin(?:code|[^a-z]|$)/i;
+    const usable = el => el instanceof HTMLInputElement && !el.disabled && !el.readOnly &&
+      !/cc-|one-time-code/i.test(el.getAttribute('autocomplete')) && !sensitive.test(labels(el));
     const isPassword = el => usable(el) && el.type === 'password';
     const isText = el => usable(el) && ['text', 'email', 'tel'].includes(el.type);
     const ACCOUNT = /user|e-?mail|login|account|identifier|phone|nick/i;
-    const named = f => /username|email/.test(f.autocomplete) || ACCOUNT.test([f.name, f.id, f.placeholder, f.getAttribute('aria-label')].join(' '));
+    const named = f => /username|email/.test(f.autocomplete) || ACCOUNT.test(labels(f));
     const scope = el => el.form || el.closest('form') || el.getRootNode();
     const passwords = root => [...root.querySelectorAll('input[type=password]')].filter(f => isPassword(f) && shown(f));
-    // The field naming the account: the last visible text field before the
-    // password, preferring one that says it takes a username or email.
     const userField = (root, password) => {
       const fields = [...root.querySelectorAll('input')].filter(f => isText(f) && shown(f) &&
         (!password || f.compareDocumentPosition(password) & Node.DOCUMENT_POSITION_FOLLOWING));
       return fields.filter(named).at(-1) || (password ? fields.at(-1) : null) || null;
     };
-    // 'password' or 'username' for the fields of a sign-in form. Fields for
-    // a new password (signing up, changing it) get nothing.
     const kind = el => {
       if (isPassword(el)) return el.autocomplete === 'new-password' ? null : 'password';
       if (!isText(el)) return null;
       const root = scope(el);
       const found = passwords(root);
       if (found.length) return userField(root, found[0]) === el ? 'username' : null;
-      // The first step of a sign-in, asking for the account alone.
       const step = root instanceof HTMLFormElement && named(el) && root.querySelectorAll('input:not([type=hidden])').length <= 3;
       return /username/.test(el.autocomplete) || step ? 'username' : null;
     };
@@ -404,7 +402,6 @@ enum FormScript {
       e.stopImmediatePropagation();
       send({ t: 'key', key: e.key });
     }, true);
-    // A sign-in that works without leaving the page takes its form away.
     const watch = field => {
       clearInterval(watching);
       let ticks = 0;
@@ -413,7 +410,6 @@ enum FormScript {
         else if (++ticks > 20) clearInterval(watching);
       }, 500);
     };
-    // A password on its way: the new one when signing up or changing it.
     const candidate = root => {
       const filled = passwords(root).filter(f => f.value);
       if (!filled.length) {
@@ -439,8 +435,6 @@ enum FormScript {
     }, true);
     const set = (el, value) => {
       el.focus();
-      // Through the prototype's setter, so frameworks tracking the value
-      // see the change.
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value);
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));

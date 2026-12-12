@@ -124,9 +124,9 @@ impl Blocker {
         self.engine.as_ref()
     }
 
-    pub fn should_block(&self, url: &str, page: &str, kind: &str) -> bool {
-        let Some(engine) = self.active_for(page) else { return false };
-        match Request::new(url, page, kind, "GET") {
+    pub fn should_block(&self, url: &str, source_url: &str, page_url: &str, kind: &str, method: &str) -> bool {
+        let Some(engine) = self.active_for(page_url) else { return false };
+        match Request::new(url, source_url, kind, method) {
             Ok(request) => engine.check_network_request(&request).should_block(),
             Err(_) => false,
         }

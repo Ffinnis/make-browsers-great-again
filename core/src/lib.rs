@@ -926,8 +926,21 @@ impl BrowserCore {
         self.load_filters_from_disk(false)
     }
 
-    pub fn should_block(&self, url: String, page: String, kind: String) -> bool {
-        self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).should_block(&url, &page, &kind)
+    pub fn should_block(
+        &self,
+        url: String,
+        source_url: String,
+        page_url: String,
+        kind: String,
+        method: String,
+    ) -> bool {
+        self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).should_block(
+            &url,
+            &source_url,
+            &page_url,
+            &kind,
+            &method,
+        )
     }
 
     pub fn needs_early_script(&self, page: String) -> bool {

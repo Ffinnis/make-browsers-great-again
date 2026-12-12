@@ -71,7 +71,7 @@ final class PopupWindow: NSObject, NSWindowDelegate, MBWebViewDelegate {
 
     private func openInTab() {
         guard !closing, !view.isClosing, let store,
-              store.openPopupInTab(view, url: url, title: title, favicon: favicon, opener: opener) else { return }
+              store.openPopupInTab(view, url: url, opener: opener, foreground: true, title: title, favicon: favicon) else { return }
         movedToTab = true
         closing = true
         window.close()
@@ -183,6 +183,17 @@ final class PopupWindow: NSObject, NSWindowDelegate, MBWebViewDelegate {
         }
     }
 
+    nonisolated func webView(_ view: MBWebView, requestsPrivateWindowWithURL url: String) {
+        MainActor.assumeIsolated { store?.webView(view, requestsPrivateWindowWithURL: url) }
+    }
+
+    nonisolated func webView(_ view: MBWebView, hostsTab tab: MBWebView, url: String, foreground: Bool, newWindow: Bool) -> Bool {
+        MainActor.assumeIsolated {
+            guard !closing, let store else { return false }
+            return store.webView(opener ?? view, hostsTab: tab, url: url, foreground: foreground, newWindow: newWindow)
+        }
+    }
+
     nonisolated func webView(_ view: MBWebView, hostsPopup popup: MBWebView, size: NSSize) -> Bool {
         MainActor.assumeIsolated {
             guard let store else { return false }
@@ -209,6 +220,11 @@ final class PopupWindow: NSObject, NSWindowDelegate, MBWebViewDelegate {
 }
 
 extension BrowserStore {
+    func canOpenTab(_ url: String, from view: MBWebView) -> Bool {
+        guard let target = URL(string: url), target.scheme == "chrome-extension" else { return true }
+        return core.tab(id: view.tabID).flatMap { URL(string: $0.url) }?.host == target.host
+    }
+
     @objc(webView:hostsPopup:size:)
     nonisolated func webView(_ view: MBWebView, hostsPopup popup: MBWebView, size: NSSize) -> Bool {
         MainActor.assumeIsolated {
@@ -223,24 +239,56 @@ extension BrowserStore {
         }
     }
 
-    func openPopupInTab(_ popup: MBWebView, url: String, title: String, favicon: Data?, opener: MBWebView?) -> Bool {
-        let owner = opener.flatMap { opener in
-            snapshot.spaces.first { s in
-                s.today.contains { $0.id == opener.tabID } || s.pinned.contains { $0.id == opener.tabID }
+    nonisolated func webView(_ view: MBWebView, hostsTab tab: MBWebView, url: String, foreground: Bool, newWindow: Bool) -> Bool {
+        MainActor.assumeIsolated {
+            guard view.tabID == 0 || views[view.tabID] === view, canOpenTab(url, from: view) else { return false }
+            if newWindow, !isPrivate, let app = NSApp.delegate as? AppDelegate {
+                let store = app.openWindow()
+                if store.openPopupInTab(tab, url: url, opener: view, foreground: true) {
+                    store.popupWindowTab = tab
+                    return true
+                }
+                store.window?.close()
             }
+            return openPopupInTab(tab, url: url, opener: view, foreground: foreground)
         }
-        let space = owner?.id ?? activeSpace.id
-        guard !url.isEmpty, let id = core.openTab(spaceId: space, url: url, activate: false) else { return false }
+    }
+
+    func openPopupInTab(_ popup: MBWebView, url: String, opener: MBWebView?, foreground: Bool,
+                        title: String = "", favicon: Data? = nil) -> Bool {
+        let space = opener.flatMap { self.space(owning: $0.tabID) }?.id ?? activeSpace.id
+        guard let id = core.openTab(spaceId: space, url: url.isEmpty ? "about:blank" : url, activate: false) else { return false }
         if !title.isEmpty { core.updateTab(id: id, url: nil, title: title) }
         if let favicon { core.setFavicon(tabId: id, png: favicon) }
         popup.tabID = id
         popup.delegate = self
+        popup.picksForInspector = !DeveloperSettings.usesChromeDevTools
         views[id] = popup
         webContainer.add(popup)
+        core.viewCreated(id: id)
         core.setLive(id: id, live: true)
-        select(id, in: space)
-        window?.makeKeyAndOrderFront(nil)
+        if foreground {
+            select(id, in: space)
+            window?.makeKeyAndOrderFront(nil)
+        } else {
+            refresh()
+        }
         return true
+    }
+
+    nonisolated func webViewDidClose(_ view: MBWebView) {
+        MainActor.assumeIsolated {
+            view.removeFromSuperview()
+            guard !MBEngine.isQuitting, views[view.tabID] === view else { return }
+            if view === popupWindowTab, views.count == 1 {
+                _ = core.closeTab(id: view.tabID)
+                window?.close()
+            } else if view.isPopup {
+                close(view.tabID)
+            } else {
+                sleep(view.tabID)
+            }
+        }
     }
 }
 

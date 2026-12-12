@@ -67,6 +67,8 @@
 	<string>${MBGA_UPDATE_FEED}</string>
 	<key>MBGAUpdatePublicKey</key>
 	<string>${MBGA_UPDATE_PUBLIC_KEY}</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Websites you allow can use Bluetooth for passkeys and devices.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Websites you allow can use the camera.</string>
 	<key>NSMicrophoneUsageDescription</key>

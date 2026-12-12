@@ -4,8 +4,8 @@ enum AdBlocking {
     private static let maxAge: TimeInterval = 4 * 86_400
 
     nonisolated static func install(core: BrowserCore) {
-        MBEngine.setRequestFilter { url, page, kind in
-            core.shouldBlock(url: url, page: page, kind: kind)
+        MBEngine.setRequestFilter { url, source, page, kind, method in
+            core.shouldBlock(url: url, sourceUrl: source, pageUrl: page, kind: kind, method: method)
         } pageScript: { page in
             core.pageScript(page: page)
         } pageReply: { page, report in

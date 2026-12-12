@@ -635,6 +635,19 @@ class ContextHandler : public CefRequestContextHandler {
  public:
   explicit ContextHandler(std::string path) : path_(std::move(path)) {}
 
+  void OnRequestContextInitialized(
+      CefRefPtr<CefRequestContext> request_context) override {
+    const char* key = "autofill.credit_card_enabled";
+    CefRefPtr<CefValue> value = CefValue::Create();
+    value->SetBool(false);
+    CefString error;
+    if ((!request_context->CanSetPreference(key) ||
+         !request_context->SetPreference(key, value, error)) &&
+        DebugEvents()) {
+      NSLog(@"Could not disable %s: %@", key, ToNS(error));
+    }
+  }
+
   CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
       CefRefPtr<CefBrowser> browser,
       CefRefPtr<CefFrame> frame,
@@ -853,22 +866,41 @@ void ReleasePopupWait(CefRefPtr<CefBrowser> opener) {
                                            nullptr);
 }
 
-void AllowPopupsByDefault(CefRefPtr<CefRequestContext> context) {
-  if (context->GetContentSetting("", "", CEF_CONTENT_SETTING_TYPE_POPUPS) !=
-      CEF_CONTENT_SETTING_VALUE_ALLOW) {
-    context->SetContentSetting("", "", CEF_CONTENT_SETTING_TYPE_POPUPS,
-                               CEF_CONTENT_SETTING_VALUE_ALLOW);
+MBPermissionState PopupPermission(CefRefPtr<CefRequestContext> context,
+                                  const std::string& origin) {
+  auto setting = context->GetContentSetting(origin, origin,
+                                            CEF_CONTENT_SETTING_TYPE_POPUPS);
+  if (setting ==
+      context->GetContentSetting("", "", CEF_CONTENT_SETTING_TYPE_POPUPS)) {
+    auto exceptions =
+        context->GetPreference("profile.content_settings.exceptions.popups");
+    auto rules = exceptions ? exceptions->GetDictionary() : nullptr;
+    std::string key = origin;
+    if (key.ends_with('/')) {
+      key.pop_back();
+    }
+    auto rule = rules ? rules->GetDictionary(key + ",*") : nullptr;
+    if (!rule || !rule->HasKey("setting")) {
+      return MBPermissionStateAsk;
+    }
   }
+  return setting == CEF_CONTENT_SETTING_VALUE_ALLOW ? MBPermissionStateAllow
+                                                    : MBPermissionStateBlock;
 }
 
-bool BlocksPopups(CefRefPtr<CefBrowser> browser, const std::string& opener) {
-  CefRefPtr<CefRequestContext> context =
-      browser->GetHost()->GetRequestContext();
-  return context->GetContentSetting("", "", CEF_CONTENT_SETTING_TYPE_POPUPS) ==
-             CEF_CONTENT_SETTING_VALUE_ALLOW &&
-         context->GetContentSetting(opener, opener,
-                                    CEF_CONTENT_SETTING_TYPE_POPUPS) ==
-             CEF_CONTENT_SETTING_VALUE_BLOCK;
+bool BlocksPopups(CefRefPtr<CefBrowser> browser, bool user_gesture) {
+  CefRefPtr<CefFrame> main = browser->GetMainFrame();
+  if (!main) {
+    return true;
+  }
+  CefURLParts parts;
+  if (!CefParseURL(main->GetURL(), parts) || !parts.origin.length) {
+    return !user_gesture;
+  }
+  auto state = PopupPermission(browser->GetHost()->GetRequestContext(),
+                               CefString(&parts.origin).ToString());
+  return state == MBPermissionStateBlock ||
+         (!user_gesture && state != MBPermissionStateAllow);
 }
 
 NSDate* DateFrom(const CefBaseTime& time) {
@@ -1042,7 +1074,7 @@ class BrowserApp : public CefApp {
     command_line->AppendSwitch("disable-chrome-login-prompt");
     AppendToListSwitch(command_line, "disable-features",
                        "SpareRendererForSitePerProcess,OptimizationHints,"
-                       "AudioServiceOutOfProcess,Prerender2");
+                       "AudioServiceOutOfProcess,Prerender2,WebPayments");
     AppendDefaultSwitch(command_line, "js-flags", "--optimize-for-size");
 
     if (g_pipe_write >= 0) {
@@ -1153,10 +1185,15 @@ class BaseClient : public CefClient,
       const CefString& requesting_origin,
       uint32_t requested_permissions,
       CefRefPtr<CefMediaAccessCallback> callback) override {
+    CefRefPtr<CefFrame> main = browser->GetMainFrame();
+    if (!main) {
+      callback->Continue(CEF_MEDIA_PERMISSION_NONE);
+      return true;
+    }
     CefRefPtr<CefRequestContext> context =
         browser->GetHost()->GetRequestContext();
     std::string origin = requesting_origin;
-    std::string top = browser->GetMainFrame()->GetURL();
+    std::string top = main->GetURL();
     std::vector<cef_content_setting_types_t> settings =
         DeviceSettings(requested_permissions);
     if (!settings.empty()) {
@@ -1571,7 +1608,9 @@ class ExtensionsClient : public BaseClient, public CefLifeSpanHandler {
         continue;
       }
       if (!url.empty()) {
-        browser->GetMainFrame()->LoadURL(url);
+        if (auto main = browser->GetMainFrame()) {
+          main->LoadURL(url);
+        }
       }
       NSView* view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
       [view.window makeKeyAndOrderFront:nil];
@@ -1878,24 +1917,40 @@ class WebClient : public BaseClient,
                      CefBrowserSettings& settings,
                      CefRefPtr<CefDictionaryValue>& extra_info,
                      bool* no_javascript_access) override {
-    if (!user_gesture &&
-        BlocksPopups(browser, browser->GetMainFrame()->GetURL().ToString())) {
+    if (closed_ || !browser->IsValid()) {
       return true;
     }
-    if (OpensElsewhere(target_disposition)) {
+    if (target_disposition == CEF_WOD_SAVE_TO_DISK ||
+        target_disposition == CEF_WOD_OFF_THE_RECORD) {
       Open(browser, ToNS(target_url), target_disposition);
+      return true;
+    }
+    if (BlocksPopups(browser, user_gesture)) {
       return true;
     }
     windowInfo.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
     ReleasePopupWait(browser);
     MBWebView* view = view_;
-    if ([view.delegate
-            respondsToSelector:@selector(webView:hostsPopup:size:)]) {
+    bool tab = OpensElsewhere(target_disposition);
+    SEL selector = tab ? @selector(webView:hostsTab:url:foreground:newWindow:)
+                       : @selector(webView:hostsPopup:size:);
+    if ([view.delegate respondsToSelector:selector]) {
       MBWebView* popup = [[MBWebView alloc] initPopupWithTabID:0];
-      NSSize size =
-          NSMakeSize(popupFeatures.widthSet ? popupFeatures.width : 0,
-                     popupFeatures.heightSet ? popupFeatures.height : 0);
-      if ([view.delegate webView:view hostsPopup:popup size:size]) {
+      BOOL hosted;
+      if (tab) {
+        hosted = [view.delegate
+               webView:view
+              hostsTab:popup
+                   url:ToNS(target_url)
+            foreground:target_disposition != CEF_WOD_NEW_BACKGROUND_TAB
+             newWindow:target_disposition == CEF_WOD_NEW_WINDOW];
+      } else {
+        NSSize size =
+            NSMakeSize(popupFeatures.widthSet ? popupFeatures.width : 0,
+                       popupFeatures.heightSet ? popupFeatures.height : 0);
+        hosted = [view.delegate webView:view hostsPopup:popup size:size];
+      }
+      if (hosted) {
         NSSize frame = popup.bounds.size;
         windowInfo.SetAsChild((__bridge CefWindowHandle)popup,
                               CefRect(0, 0, frame.width, frame.height));
@@ -1907,6 +1962,9 @@ class WebClient : public BaseClient,
         return false;
       }
       [popup enginePopupAborted];
+      if (tab) {
+        return true;
+      }
     }
     client = AuxiliaryClient::Popups();
     return false;
@@ -1944,9 +2002,18 @@ class WebClient : public BaseClient,
   void Open(CefRefPtr<CefBrowser> browser,
             NSString* url,
             WindowOpenDisposition disposition) {
+    if (closed_) {
+      return;
+    }
     MBWebView* view = view_;
     if (disposition == CEF_WOD_SAVE_TO_DISK) {
       browser->GetHost()->StartDownload(url.UTF8String);
+    } else if (disposition == CEF_WOD_OFF_THE_RECORD) {
+      if ([view.delegate
+              respondsToSelector:@selector(
+                                     webView:requestsPrivateWindowWithURL:)]) {
+        [view.delegate webView:view requestsPrivateWindowWithURL:url];
+      }
     } else if (disposition == CEF_WOD_NEW_WINDOW &&
                [view.delegate
                    respondsToSelector:@selector(
@@ -1992,13 +2059,17 @@ class WebClient : public BaseClient,
   }
 
   void LoadDeferred(CefRefPtr<CefBrowser> browser) {
-    if (deferred_url_.empty()) {
+    if (closed_ || deferred_url_.empty() || view_.isClosing) {
+      return;
+    }
+    CefRefPtr<CefFrame> main = browser->GetMainFrame();
+    if (!main) {
       return;
     }
     prepared_url_ = deferred_url_;
     deferred_url_.clear();
     if (prepared_url_.rfind("chrome-extension://", 0) == 0) {
-      browser->GetMainFrame()->LoadURL(prepared_url_);
+      main->LoadURL(prepared_url_);
       return;
     }
     NSData* json =
@@ -2009,7 +2080,7 @@ class WebClient : public BaseClient,
                                             encoding:NSUTF8StringEncoding];
     NSString* script =
         [NSString stringWithFormat:@"location.replace(%@[0])", array];
-    browser->GetMainFrame()->ExecuteJavaScript(script.UTF8String, "", 0);
+    main->ExecuteJavaScript(script.UTF8String, "", 0);
   }
 
   bool DoClose(CefRefPtr<CefBrowser> browser) override {
@@ -2018,6 +2089,8 @@ class WebClient : public BaseClient,
   }
 
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+    closed_ = true;
+    CancelDeferredLoad();
     [view_ engineDidCloseBrowser];
     BrowserGone();
   }
@@ -2077,6 +2150,9 @@ class WebClient : public BaseClient,
     std::string text = message.ToString();
     if (text.rfind(kCosmeticPrefix, 0) == 0) {
       CefRefPtr<CefFrame> main = browser->GetMainFrame();
+      if (!main) {
+        return true;
+      }
       NSString* reply =
           g_page_reply ? g_page_reply(ToNS(main->GetURL()),
                                       @(text.c_str() + strlen(kCosmeticPrefix)))
@@ -2296,8 +2372,12 @@ class WebClient : public BaseClient,
     CefRefPtr<CefNavigationEntry> entry =
         browser->GetHost()->GetVisibleNavigationEntry();
     bool valid = entry && entry->IsValid();
-    std::string url = valid ? entry->GetURL().ToString()
-                            : browser->GetMainFrame()->GetURL().ToString();
+    CefRefPtr<CefFrame> main = browser->GetMainFrame();
+    if (!valid && !main) {
+      return result;
+    }
+    std::string url =
+        valid ? entry->GetURL().ToString() : main->GetURL().ToString();
     if (url.rfind("http://", 0) == 0) {
       result.level = MBConnectionSecurityInsecure;
       result.problem = @"Information you send or receive on this site, like "
@@ -2409,7 +2489,11 @@ class WebClient : public BaseClient,
     }
     NSString* name = [NSFileManager.defaultManager displayNameAtPath:app.path]
                          .stringByDeletingPathExtension;
-    AskPermission(browser, browser->GetMainFrame()->GetURL(),
+    CefRefPtr<CefFrame> main = browser->GetMainFrame();
+    if (!main) {
+      return true;
+    }
+    AskPermission(browser, main->GetURL(),
                   [NSString stringWithFormat:@"open %@", name],
                   ^(BOOL allowed) {
                     if (allowed) {
@@ -3065,6 +3149,9 @@ class WebClient : public BaseClient,
       bool is_download,
       const CefString& request_initiator,
       bool& disable_default_handling) override {
+    if (closed_ || !browser || !browser->IsValid()) {
+      return nullptr;
+    }
     if (g_extension_bridge &&
         request->GetURL().ToString().rfind(kBridgeOrigin, 0) == 0) {
       return BridgeHandlerFor(ContextKey(browser), request, request_initiator);
@@ -3073,19 +3160,31 @@ class WebClient : public BaseClient,
             ConverterWorkerHandlerFor(request)) {
       return worker;
     }
-    return g_request_filter && !is_download ? this : nullptr;
+    if (!g_request_filter || is_download) {
+      return nullptr;
+    }
+    const char* kind = RequestKind(request->GetResourceType());
+    CefRefPtr<CefFrame> main = browser->GetMainFrame();
+    if (!kind || !main) {
+      return nullptr;
+    }
+    NSString* page = ToNS(main->GetURL());
+    NSString* source = frame && frame->IsValid() ? ToNS(frame->GetURL()) : nil;
+    if (!source.length) {
+      source = request_initiator.empty() ? page : ToNS(request_initiator);
+    }
+    return g_request_filter(ToNS(request->GetURL()), source, page, @(kind),
+                            ToNS(request->GetMethod()))
+               ? this
+               : nullptr;
   }
 
   ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser> browser,
                                    CefRefPtr<CefFrame> frame,
                                    CefRefPtr<CefRequest> request,
                                    CefRefPtr<CefCallback> callback) override {
-    const char* kind = RequestKind(request->GetResourceType());
-    if (!kind || !browser) {
-      return RV_CONTINUE;
-    }
-    NSString* page = ToNS(browser->GetMainFrame()->GetURL());
-    if (!g_request_filter(ToNS(request->GetURL()), page, @(kind))) {
+    if (closed_ || !browser || !browser->IsValid() ||
+        !browser->GetMainFrame()) {
       return RV_CONTINUE;
     }
     blocked_++;
@@ -3295,7 +3394,9 @@ class WebClient : public BaseClient,
         stringWithFormat:@"(() => { %@ if (m) m.%s = !m.%s; })()",
                          MediaAtPoint(browser, params, "HTMLMediaElement"),
                          property, property];
-    browser->GetMainFrame()->ExecuteJavaScript(script.UTF8String, "", 0);
+    if (auto main = browser->GetMainFrame()) {
+      main->ExecuteJavaScript(script.UTF8String, "", 0);
+    }
   }
 
   void AddExtensionItems(CefRefPtr<CefContextMenuParams> params,
@@ -3443,6 +3544,7 @@ class WebClient : public BaseClient,
   CefRefPtr<CefRegistration> devtools_;
   std::string document_script_;
   std::string deferred_url_;
+  std::atomic<bool> closed_{false};
   std::vector<std::string> favicon_urls_;
   std::map<int, __weak MBWebView*> pending_popups_;
   CFAbsoluteTime created_;
@@ -4187,6 +4289,7 @@ class CookieKeys : public CefCookieVisitor {
     return nil;
   }
   _tabID = tabID;
+  _popup = YES;
   self.wantsLayer = YES;
   _client = new WebClient(self);
   [g_views addObject:self];
@@ -4246,7 +4349,9 @@ class CookieKeys : public CefCookieVisitor {
 
 - (void)loadURL:(NSString*)url {
   if (_browser) {
-    _browser->GetMainFrame()->LoadURL(url.UTF8String);
+    if (auto main = _browser->GetMainFrame()) {
+      main->LoadURL(url.UTF8String);
+    }
   } else {
     _pendingURL = [url copy];
   }
@@ -4504,7 +4609,8 @@ class CookieKeys : public CefCookieVisitor {
     return;
   }
   CefURLParts parts;
-  if (!CefParseURL(_browser->GetMainFrame()->GetURL(), parts)) {
+  CefRefPtr<CefFrame> main = _browser->GetMainFrame();
+  if (!main || !CefParseURL(main->GetURL(), parts)) {
     return;
   }
   std::string origin = CefString(&parts.origin).ToString();
@@ -4517,7 +4623,9 @@ class CookieKeys : public CefCookieVisitor {
   CefRefPtr<CefBrowser> browser = _browser;
   _client->Call(_browser, "Storage.clearDataForOrigin", params,
                 [browser](CefRefPtr<CefDictionaryValue>) {
-                  browser->ReloadIgnoreCache();
+                  if (browser->IsValid()) {
+                    browser->ReloadIgnoreCache();
+                  }
                 });
 }
 
@@ -4564,7 +4672,8 @@ class CookieKeys : public CefCookieVisitor {
     return std::string();
   }
   CefURLParts parts;
-  if (!CefParseURL(_browser->GetMainFrame()->GetURL(), parts)) {
+  CefRefPtr<CefFrame> main = _browser->GetMainFrame();
+  if (!main || !CefParseURL(main->GetURL(), parts)) {
     return std::string();
   }
   std::string scheme = CefString(&parts.scheme).ToString();
@@ -4582,7 +4691,7 @@ class CookieKeys : public CefCookieVisitor {
   CefRefPtr<CefRequestContext> context =
       _browser->GetHost()->GetRequestContext();
   if (permission == MBSitePermissionPopups) {
-    AllowPopupsByDefault(context);
+    return PopupPermission(context, origin);
   }
   switch (context->GetContentSetting(origin, origin,
                                      ContentSettingFor(permission))) {
@@ -4600,9 +4709,6 @@ class CookieKeys : public CefCookieVisitor {
   }
   CefRefPtr<CefRequestContext> context =
       _browser->GetHost()->GetRequestContext();
-  if (permission == MBSitePermissionPopups) {
-    AllowPopupsByDefault(context);
-  }
   cef_content_setting_values_t value =
       state == MBPermissionStateAllow   ? CEF_CONTENT_SETTING_VALUE_ALLOW
       : state == MBPermissionStateBlock ? CEF_CONTENT_SETTING_VALUE_BLOCK
@@ -4796,8 +4902,8 @@ class CookieKeys : public CefCookieVisitor {
 }
 
 - (void)runScript:(NSString*)script {
-  if (_browser) {
-    _browser->GetMainFrame()->ExecuteJavaScript(script.UTF8String, "", 0);
+  if (auto main = _browser ? _browser->GetMainFrame() : nullptr) {
+    main->ExecuteJavaScript(script.UTF8String, "", 0);
   }
 }
 
@@ -4814,15 +4920,16 @@ class CookieKeys : public CefCookieVisitor {
 }
 
 - (void)probeMedia {
-  if (_browser && !_capturing) {
-    _browser->GetMainFrame()->ExecuteJavaScript(kMediaProbeScript, "", 0);
+  if (auto main =
+          _browser && !_capturing ? _browser->GetMainFrame() : nullptr) {
+    main->ExecuteJavaScript(kMediaProbeScript, "", 0);
   }
 }
 
 - (void)setMediaPaused:(BOOL)paused {
-  if (_browser) {
-    _browser->GetMainFrame()->ExecuteJavaScript(
-        paused ? kPauseMediaScript : kResumeMediaScript, "", 0);
+  if (auto main = _browser ? _browser->GetMainFrame() : nullptr) {
+    main->ExecuteJavaScript(paused ? kPauseMediaScript : kResumeMediaScript, "",
+                            0);
   }
 }
 
@@ -4963,7 +5070,7 @@ class CookieKeys : public CefCookieVisitor {
     [self scheduleCloseFallback];
   } else if (_pendingURL) {
     _client->CancelDeferredLoad();
-    _browser->GetMainFrame()->LoadURL(_pendingURL.UTF8String);
+    [self loadURL:_pendingURL];
     _pendingURL = nil;
   }
 }

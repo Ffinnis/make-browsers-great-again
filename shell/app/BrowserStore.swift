@@ -202,6 +202,7 @@ final class BrowserStore: NSObject {
     let pager = PagerModel()
     let webContainer = WebContainerView()
     weak var window: NSWindow?
+    weak var popupWindowTab: MBWebView?
     private(set) var draggingItem: UInt64? {
         didSet { if (draggingItem == nil) != (oldValue == nil) { changed(.drag) } }
     }
@@ -1559,10 +1560,7 @@ extension BrowserStore: MBWebViewDelegate {
 
     nonisolated func webView(_ view: MBWebView, requestsNewTabWithURL url: String, foreground: Bool) {
         MainActor.assumeIsolated {
-            if let origin = URL(string: url), origin.scheme == "chrome-extension",
-               core.tab(id: view.tabID).flatMap({ URL(string: $0.url) })?.host != origin.host {
-                return
-            }
+            guard canOpenTab(url, from: view) else { return }
             let space = space(owning: view.tabID)?.id ?? activeSpace.id
             let id = core.openTab(spaceId: space, url: url, activate: foreground && isFront)
             if !foreground, let id, let tab = core.tab(id: id) { createView(for: tab) }
@@ -1752,13 +1750,6 @@ extension BrowserStore: MBWebViewDelegate {
         MainActor.assumeIsolated {
             guard isCurrent(view) else { return }
             passwords.receive(message, url: url, frame: frame, from: view)
-        }
-    }
-
-    nonisolated func webViewDidClose(_ view: MBWebView) {
-        MainActor.assumeIsolated {
-            view.removeFromSuperview()
-            if !MBEngine.isQuitting, views[view.tabID] === view { sleep(view.tabID) }
         }
     }
 }

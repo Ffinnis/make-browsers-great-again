@@ -7,7 +7,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class MBWebView;
 
-typedef BOOL (^MBRequestFilter)(NSString* url, NSString* page, NSString* kind);
+typedef BOOL (^MBRequestFilter)(NSString* url,
+                                NSString* source,
+                                NSString* page,
+                                NSString* kind,
+                                NSString* method);
 typedef NSString* _Nonnull (^MBPageScript)(NSString* page);
 typedef NSString* _Nonnull (^MBPageReply)(NSString* page, NSString* report);
 typedef BOOL (^MBEarlyScript)(NSString* page);
@@ -75,6 +79,12 @@ typedef void (^MBCredentialsHandler)(
     choseContextMenuItem:(NSString*)itemID
                  context:(NSDictionary*)context;
 - (void)webView:(MBWebView*)view requestsNewWindowWithURL:(NSString*)url;
+- (void)webView:(MBWebView*)view requestsPrivateWindowWithURL:(NSString*)url;
+- (BOOL)webView:(MBWebView*)view
+       hostsTab:(MBWebView*)tab
+            url:(NSString*)url
+     foreground:(BOOL)foreground
+      newWindow:(BOOL)newWindow;
 - (nullable NSString*)searchEngineNameForWebView:(MBWebView*)view;
 - (void)webView:(MBWebView*)view searchesFor:(NSString*)text;
 - (void)webView:(MBWebView*)view didChangeStatus:(NSString*)status;
@@ -260,6 +270,7 @@ typedef void (^MBExtensionBridge)(NSString* profilePath,
 @property(nonatomic, readonly) int browserIdentifier;
 @property(nonatomic, weak, nullable) id<MBWebViewDelegate> delegate;
 @property(nonatomic, readonly, getter=isClosing) BOOL closing;
+@property(nonatomic, readonly, getter=isPopup) BOOL popup;
 
 - (void)loadURL:(NSString*)url;
 - (void)goBack;

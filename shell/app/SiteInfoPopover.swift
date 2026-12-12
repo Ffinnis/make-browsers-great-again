@@ -7,8 +7,6 @@ final class SiteInfoViewController: NSViewController {
         let kind: MBSitePermission
         let title: String
         let symbol: String
-        var choices: [MBPermissionState] { kind == .popups ? [.allow, .block] : [.ask, .allow, .block] }
-        var standard: MBPermissionState { kind == .popups ? .allow : .ask }
     }
 
     private static let permissions = [
@@ -16,7 +14,7 @@ final class SiteInfoViewController: NSViewController {
         Permission(kind: .microphone, title: "Microphone", symbol: "mic"),
         Permission(kind: .location, title: "Location", symbol: "location"),
         Permission(kind: .notifications, title: "Notifications", symbol: "bell"),
-        Permission(kind: .popups, title: "Pop-ups and Redirects", symbol: "macwindow.on.rectangle"),
+        Permission(kind: .popups, title: "Pop-ups", symbol: "macwindow.on.rectangle"),
     ]
 
     private static let width: CGFloat = 320
@@ -153,8 +151,8 @@ final class SiteInfoViewController: NSViewController {
         picker.controlSize = .small
         picker.setContentHuggingPriority(.required, for: .horizontal)
         picker.font = Theme.font(11)
-        for choice in permission.choices {
-            picker.addItem(withTitle: Self.title(of: choice))
+        for choice in [MBPermissionState.ask, .allow, .block] {
+            picker.addItem(withTitle: Self.title(of: choice, for: permission.kind))
             picker.lastItem?.tag = choice.rawValue
         }
         picker.setAccessibilityLabel(permission.title)
@@ -171,25 +169,20 @@ final class SiteInfoViewController: NSViewController {
         return row
     }
 
-    private static func title(of state: MBPermissionState) -> String {
+    private static func title(of state: MBPermissionState, for kind: MBSitePermission) -> String {
         switch state {
         case .allow: "Allow"
         case .block: "Block"
-        default: "Ask"
+        default: kind == .popups ? "Block unsolicited (default)" : "Ask"
         }
     }
 
-    private func state(of permission: Permission) -> MBPermissionState {
-        let state = page.state(for: permission.kind)
-        return permission.choices.contains(state) ? state : permission.standard
-    }
-
     private func select(_ permission: Permission, in picker: NSPopUpButton) {
-        picker.selectItem(withTag: state(of: permission).rawValue)
+        picker.selectItem(withTag: page.state(for: permission.kind).rawValue)
     }
 
     private func updateReset() {
-        reset.isEnabled = pickers.contains { permission, _ in state(of: permission) != permission.standard }
+        reset.isEnabled = pickers.contains { permission, _ in page.state(for: permission.kind) != .ask }
     }
 
     private func resetPermissions() {

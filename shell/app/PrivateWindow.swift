@@ -16,6 +16,10 @@ extension Snapshot {
 extension BrowserStore {
     var isPrivate: Bool { privateSpace != nil }
 
+    nonisolated func webView(_ view: MBWebView, requestsPrivateWindowWithURL url: String) {
+        MainActor.assumeIsolated { _ = (NSApp.delegate as? AppDelegate)?.openPrivateWindow(url: url) }
+    }
+
     func tintColors(matchPage: Bool, dark: Bool) -> [UInt32] {
         var colors = snapshot.spaces.map(\.color)
         guard matchPage, !isPrivate, colors.indices.contains(activeSpaceIndex),
@@ -49,13 +53,14 @@ extension AppDelegate {
     @objc func newPrivateWindow(_ sender: Any?) { openPrivateWindow().commandBar = .newTab }
 
     @discardableResult
-    func openPrivateWindow() -> BrowserStore {
+    func openPrivateWindow(url: String? = nil) -> BrowserStore {
         let store = BrowserStore(core: core, newWindow: true, privateSpace: core.openPrivateSpace())
         let window = makeWindow(for: store)
         window.appearance = NSAppearance(named: .darkAqua)
         window.title = "MBGA Private"
         store.refresh()
         window.makeKeyAndOrderFront(nil)
+        if let url { store.openInPrivateSpace(url.isEmpty ? "about:blank" : url) }
         return store
     }
 }
