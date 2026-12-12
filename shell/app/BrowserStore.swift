@@ -70,6 +70,7 @@ struct NetworkEntry {
     var size: Int?
     let started: Double
     var ended: Double?
+    var interrupted = false
     var failure: String?
 }
 
@@ -170,7 +171,8 @@ final class BrowserStore: NSObject {
     private var networkLogs: [UInt64: [NetworkEntry]] = [:]
     private var networkNumbers: [UInt64: Int] = [:]
     private var consoleLogs: [UInt64: [ConsoleEntry]] = [:]
-    private(set) var agentActiveTabs: Set<UInt64> = []
+    private var agentUses: [UInt64: Int] = [:]
+    var agentActiveTabs: Dictionary<UInt64, Int>.Keys { agentUses.keys }
     private var agentTimers: [UInt64: Timer] = [:]
     private(set) var pageColors: [String: RGB] = [:] {
         didSet { changed(.pageColors) }
@@ -241,6 +243,7 @@ final class BrowserStore: NSObject {
         self.core = core
         self.privateSpace = privateSpace
         let snapshot = core.snapshot().seen(fromPrivateSpace: privateSpace)
+        MBEngine.setRequestFilterEnabled(snapshot.blockAds)
         coreSnapshot = snapshot
         ownSpace = snapshot.activeSpace
         ownTabs = Dictionary(uniqueKeysWithValues: snapshot.spaces.map { ($0.id, $0.activeTab) })
@@ -960,14 +963,11 @@ final class BrowserStore: NSObject {
 
     func setBlockAds(_ enabled: Bool) {
         core.setBlockAds(enabled: enabled)
+        MBEngine.setRequestFilterEnabled(enabled)
         refresh()
-        guard enabled else {
-            reload()
-            return
-        }
-        let core = core
+        guard enabled else { return reload() }
         Task {
-            _ = await Task.detached(priority: .userInitiated) { core.loadFilters() }.value
+            _ = await AdBlocking.reload(core: core)
             reload()
         }
     }
@@ -1371,12 +1371,6 @@ extension BrowserStore {
         return store.views[id] != nil && store.navStates[id] != nil
     }
 
-    func holdDrawing(_ id: UInt64) -> (started: Bool, release: () -> Void) {
-        let store = keeper(of: id)
-        guard id != store.visibleTabID, let view = store.views[id] else { return (false, {}) }
-        return store.webContainer.holdDrawing(view, grace: 30)
-    }
-
     func navState(of id: UInt64) -> NavState { keeper(of: id).navStates[id] ?? NavState() }
 
     func devReport(of id: UInt64) -> DevPageReport { keeper(of: id).devReports[id] ?? DevPageReport() }
@@ -1438,8 +1432,6 @@ extension BrowserStore {
             refresh()
         }
         if views[id] == nil, let tab = core.tab(id: id) { createView(for: tab) }
-        views[id]?.recordsNetwork = true
-        views[id]?.attachToFrames()
         return id
     }
 
@@ -1485,22 +1477,41 @@ extension BrowserStore {
         changed(.agent)
     }
 
-    func agentActed(on id: UInt64) {
+    func holdForAgent(_ view: MBWebView) -> (started: Bool, release: () -> Void) {
+        let id = view.tabID
         core.noteAgentUse(id: id)
+        view.recordsNetwork = true
+        view.attachToFrames()
+        agentTimers.removeValue(forKey: id)?.invalidate()
         let wasActive = agentActiveTabs.contains(id)
-        agentActiveTabs.insert(id)
-        agentTimers[id]?.invalidate()
-        let timer = Timer(timeInterval: 1.6, repeats: false) { [weak self] _ in
+        agentUses[id, default: 0] += 1
+        if !wasActive, id == visibleTabID { changed(.agent) }
+        let hold = keeper(of: id).webContainer.holdDrawing(view, grace: 30)
+        return (hold.started, {
+            hold.release()
+            self.agentUses[id]? -= 1
+            if self.agentUses[id] == 0 { self.endAgentActivity(on: view) }
+        })
+    }
+
+    private func endAgentActivity(on view: MBWebView) {
+        let id = view.tabID
+        let timer = Timer(timeInterval: 1.6, repeats: false) { [weak self, weak view] _ in
             MainActor.assumeIsolated {
+                view?.recordsNetwork = false
                 guard let self else { return }
-                self.agentActiveTabs.remove(id)
+                let store = self.keeper(of: id)
+                if var log = store.networkLogs[id] {
+                    for index in log.indices where log[index].ended == nil && !log[index].interrupted { log[index].interrupted = true }
+                    store.networkLogs[id] = log
+                }
+                self.agentUses[id] = nil
                 self.agentTimers[id] = nil
                 if id == self.visibleTabID { self.changed(.agent) }
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         agentTimers[id] = timer
-        if !wasActive, id == visibleTabID { changed(.agent) }
     }
 
     var agentActingOnVisibleTab: Bool { visibleTabID.map { agentActiveTabs.contains($0) } ?? false }

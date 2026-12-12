@@ -95,6 +95,7 @@ MBCredentialsHandler g_credentials_handler = nil;
 bool g_strict_site_isolation = true;
 std::string g_isolated_origins;
 MBRequestFilter g_request_filter = nil;
+std::atomic<bool> g_request_filter_enabled{true};
 MBPageScript g_page_script = nil;
 MBEarlyScript g_early_script = nil;
 MBPageReply g_page_reply = nil;
@@ -670,7 +671,9 @@ class ContextHandler : public CefRequestContextHandler {
 
 NSString* DocumentScriptFor(const std::string& url) {
   if (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0) {
-    return g_page_script ? g_page_script(@(url.c_str())) : nil;
+    return g_request_filter_enabled && g_page_script
+               ? g_page_script(@(url.c_str()))
+               : nil;
   }
   if (url.rfind("chrome-extension://", 0) == 0) {
     return g_extension_script ? g_extension_script(@(url.c_str())) : nil;
@@ -1052,7 +1055,7 @@ class BrowserApp : public CefApp {
     AppendDefaultSwitch(command_line, "process-per-site");
     if (!g_strict_site_isolation) {
       AppendToListSwitch(command_line, "disable-features", "SitePerProcess");
-      AppendDefaultSwitch(command_line, "renderer-process-limit", "4");
+      AppendDefaultSwitch(command_line, "renderer-process-limit", "6");
       if (!g_isolated_origins.empty()) {
         AppendDefaultSwitch(command_line, "isolate-origins",
                             g_isolated_origins);
@@ -1061,21 +1064,20 @@ class BrowserApp : public CefApp {
 
     AppendToListSwitch(command_line, "enable-features",
                        "MemoryPurgeInBackground:"
-                       "memory_purge_background_min_delay/30s/"
-                       "memory_purge_background_max_delay/60s");
+                       "memory_purge_background_min_delay/60s/"
+                       "memory_purge_background_max_delay/180s");
     AppendToListSwitch(command_line, "enable-features", "MemoryPurgeOnFreeze");
-    AppendToListSwitch(command_line, "disable-features",
-                       "MemoryCacheStrongReference");
+    AppendToListSwitch(command_line, "enable-features",
+                       "MemoryCacheStrongReference:"
+                       "memory_cache_strong_ref_total_size_threshold/25165824");
     AppendToListSwitch(command_line, "enable-features",
                        "ReclaimPrepaintTilesWhenIdle,ReclaimOldPrepaintTiles");
     AppendToListSwitch(command_line, "enable-features",
                        "NetworkServiceInProcess2");
-    AppendDefaultSwitch(command_line, "disable-quic");
     command_line->AppendSwitch("disable-chrome-login-prompt");
     AppendToListSwitch(command_line, "disable-features",
                        "SpareRendererForSitePerProcess,OptimizationHints,"
                        "AudioServiceOutOfProcess,Prerender2,WebPayments");
-    AppendDefaultSwitch(command_line, "js-flags", "--optimize-for-size");
 
     if (g_pipe_write >= 0) {
       command_line->AppendSwitch("remote-debugging-pipe");
@@ -2037,10 +2039,17 @@ class WebClient : public BaseClient,
     [popup enginePopupAborted];
   }
 
+  void EnablePage(CefRefPtr<CefBrowser> browser) {
+    if (!page_enabled_) {
+      page_enabled_ = browser->GetHost()->ExecuteDevToolsMethod(
+                          0, "Page.enable", nullptr) != 0;
+    }
+  }
+
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     devtools_ = browser->GetHost()->AddDevToolsMessageObserver(this);
-    if (g_page_script || g_extension_script || g_convert_video) {
-      browser->GetHost()->ExecuteDevToolsMethod(0, "Page.enable", nullptr);
+    if (g_page_script || g_extension_script) {
+      EnablePage(browser);
     }
     SyncMediaShim(browser);
     [view_ engineDidCreateBrowser:browser];
@@ -2314,7 +2323,7 @@ class WebClient : public BaseClient,
       frame->ExecuteJavaScript(script.UTF8String, "", 0);
     }
     bool web = url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0;
-    if (web && media_shim_ && !MediaShim().empty()) {
+    if (web && media_shim_ && media_script_.empty()) {
       frame->ExecuteJavaScript(MediaShim(), "", 0);
     }
     form_token_.clear();
@@ -2824,7 +2833,7 @@ class WebClient : public BaseClient,
       UnfollowWorkers(browser);
       return;
     }
-    Call(browser, "Page.enable", nullptr);
+    EnablePage(browser);
     CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
     params->SetString("source", MediaShim());
     CefRefPtr<WebClient> client(this);
@@ -3160,7 +3169,7 @@ class WebClient : public BaseClient,
             ConverterWorkerHandlerFor(request)) {
       return worker;
     }
-    if (!g_request_filter || is_download) {
+    if (!g_request_filter_enabled || !g_request_filter || is_download) {
       return nullptr;
     }
     const char* kind = RequestKind(request->GetResourceType());
@@ -3575,6 +3584,7 @@ class WebClient : public BaseClient,
   bool inspector_picks_ = false;
   std::map<int, RawReply> session_replies_;
   int next_session_message_ = 1000000000;
+  bool page_enabled_ = false;
   bool network_enabled_ = false;
   bool media_shim_ = false;
   bool auto_attached_ = false;
@@ -3974,6 +3984,10 @@ class CookieKeys : public CefCookieVisitor {
   g_early_script = early;
 }
 
++ (void)setRequestFilterEnabled:(BOOL)enabled {
+  g_request_filter_enabled = enabled;
+}
+
 + (void)setFormScript:(NSString*)script {
   g_form_script = script.UTF8String;
 }
@@ -4269,7 +4283,8 @@ class CookieKeys : public CefCookieVisitor {
   std::string start = url.UTF8String;
   bool web = [url hasPrefix:@"https://"] || [url hasPrefix:@"http://"];
   bool extension = [url hasPrefix:@"chrome-extension://"];
-  if ((g_page_script && web && (!g_early_script || g_early_script(url))) ||
+  if ((g_request_filter_enabled && g_page_script && web &&
+       (!g_early_script || g_early_script(url))) ||
       (g_extension_script && extension)) {
     _client->DeferFirstLoad(start);
     start = "about:blank";
@@ -4837,8 +4852,10 @@ class CookieKeys : public CefCookieVisitor {
   _recordsNetwork = records;
   if (_browser) {
     _client->SetRecordingNetwork(records);
-    _client->SetNetworkOverrides(_browser, _cacheDisabled, _latency,
-                                 _throughput);
+    if (!_forwardsDevToolsEvents) {
+      _client->SetNetworkOverrides(_browser, _cacheDisabled, _latency,
+                                   _throughput);
+    }
   }
 }
 

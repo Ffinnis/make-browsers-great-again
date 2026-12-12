@@ -111,15 +111,12 @@ final class AgentCommands {
         if let url = store.core.tab(id: id)?.url { try allow(url) }
         let loaded = store.isLoaded(id)
         guard let view = store.engineView(for: id) else { throw AgentError("Tab t\(id) has no page.") }
-        if !loaded { try await waitForLoad(id, timeout: 15) }
-        view.recordsNetwork = true
-        view.attachToFrames()
-        store.agentActed(on: id)
         if Self.drawing?.releases[id] == nil {
-            let hold = store.holdDrawing(id)
+            let hold = store.holdForAgent(view)
             if let drawing = Self.drawing { drawing.releases[id] = hold.release } else { hold.release() }
             if hold.started { try await Task.sleep(for: .milliseconds(300)) }
         }
+        if !loaded { try await waitForLoad(id, timeout: 15) }
         return view
     }
 
@@ -337,7 +334,7 @@ final class AgentCommands {
         if let filter = args.flags["filter"]?.lowercased() { entries = entries.filter { $0.url.lowercased().contains(filter) || $0.type.contains(filter) } }
         if args.has("api") { entries = entries.filter { ["xhr", "fetch"].contains($0.type) } }
         guard !entries.isEmpty else {
-            return "No requests recorded. Requests are logged from the first command on a tab; `mbga reload` to see a page's own."
+            return "No requests recorded. Requests are logged during agent activity. Run `mbga reload` to capture a page load."
         }
         let origin = URLComponents(string: store.core.tab(id: id)?.url ?? "").map { "\($0.scheme ?? "")://\($0.host ?? "")" + ($0.port.map { ":\($0)" } ?? "") }
         let max = args.int("max") ?? 60
@@ -345,7 +342,7 @@ final class AgentCommands {
             var url = entry.url
             if let origin, url.hasPrefix(origin) { url = String(url.dropFirst(origin.count)) }
             if url.count > 90 { url = String(url.prefix(89)) + "…" }
-            let status = entry.failure ?? entry.status.map(String.init) ?? "…"
+            let status = entry.failure ?? entry.status.map(String.init) ?? (entry.interrupted ? "recording stopped" : "…")
             let size = entry.size.map { $0 >= 1024 ? String(format: "%.1f KB", Double($0) / 1024) : "\($0) B" } ?? ""
             let time = entry.ended.map { "\(Int(($0 - entry.started) * 1000)) ms" } ?? ""
             return "#\(entry.number) \(entry.method) \(status) \(entry.type) \(url) \(size) \(time)".trimmingCharacters(in: .whitespaces)
@@ -814,7 +811,7 @@ extension AgentCommands {
         var quietSince = Date()
         while Date() < deadline {
             let entries = store.networkEntries(of: id)
-            let busy = entries.contains { $0.ended == nil && $0.failure == nil && Self.awaitedRequests.contains($0.type) }
+            let busy = entries.contains { $0.ended == nil && !$0.interrupted && Self.awaitedRequests.contains($0.type) }
             if busy || entries.last?.number != last {
                 last = entries.last?.number
                 quietSince = Date()

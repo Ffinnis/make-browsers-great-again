@@ -245,6 +245,8 @@ typedef void (^MBExtensionBridge)(NSString* profilePath,
                pageReply:(MBPageReply)reply
              earlyScript:(MBEarlyScript)early;
 
++ (void)setRequestFilterEnabled:(BOOL)enabled;
+
 + (void)setFormScript:(NSString*)script;
 
 + (void)setConvertsVideo:(BOOL)converts;

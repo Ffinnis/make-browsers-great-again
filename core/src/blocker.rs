@@ -29,14 +29,23 @@ add(__CSS__);
 try{__SCRIPTLETS__}catch(e){}
 __COLLECT__})();";
 
-const COLLECTOR: &str = r"var seenC=new Set(),seenI=new Set(),pending=[],timer=0;
+const COLLECTOR: &str = r"var seenC=new Set(),seenI=new Set(),attrNodes=new Set(),treeNodes=new Set(),timer=0;
 function scan(el,c,i){if(el.classList)for(var k of el.classList)if(!seenC.has(k)){seenC.add(k);c.push(k);}
 if(el.id&&!seenI.has(el.id)){seenI.add(el.id);i.push(el.id);}}
-function flush(){timer=0;var c=[],i=[];for(var n of pending.splice(0)){if(n.nodeType!==1)continue;scan(n,c,i);
-var all=n.querySelectorAll('[class],[id]');for(var j=0;j<all.length;j++)scan(all[j],c,i);}
+function flush(){timer=0;var c=[],i=[];
+for(var n of attrNodes)scan(n,c,i);
+treeNodes.forEach(function(n){
+for(var p=n.parentElement;p;p=p.parentElement)if(treeNodes.has(p))return;
+scan(n,c,i);for(var el of n.querySelectorAll('[class],[id]'))scan(el,c,i);});
+attrNodes.clear();treeNodes.clear();
 for(var s=0;s<c.length||s<i.length;s+=500)console.debug('__mbga_cosmetic:'+JSON.stringify({c:c.slice(s,s+500),i:i.slice(s,s+500)}));}
-function later(n){pending.push(n);if(!timer)timer=setTimeout(flush,300);}
-function start(){later(document.documentElement);new MutationObserver(function(ms){for(var m of ms){if(m.type==='attributes')later(m.target);else m.addedNodes.forEach(later);}}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class','id']});}
+function later(){if(!timer)timer=setTimeout(flush,300);}
+function start(){treeNodes.add(document.documentElement);later();
+new MutationObserver(function(ms){for(var m of ms){
+if(m.type==='attributes')attrNodes.add(m.target);
+else for(var n of m.addedNodes)if(n.nodeType===1)treeNodes.add(n);}
+if(attrNodes.size||treeNodes.size)later();
+}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class','id']});}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();";
 
 #[derive(serde::Deserialize)]
