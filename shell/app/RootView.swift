@@ -18,6 +18,7 @@ final class RootView: NSView {
     private let peek = PeekContainerView()
     private let smear = MotionSmearView()
     private let toast: ToastView
+    private let progress: PageLoadProgress
     private var commandBar: CommandBarView?
     private var sheets = SheetPresenter()
     private var shownLayout: SidebarLayout
@@ -31,6 +32,7 @@ final class RootView: NSView {
         devToolbar = DevToolbarView(store: store)
         inspector = InspectorView(store: store)
         toast = ToastView(store: store)
+        progress = PageLoadProgress(store: store)
         shownLayout = store.layout
         super.init(frame: NSRect(x: 0, y: 0, width: 1280, height: 820))
         wantsLayer = true
@@ -93,6 +95,7 @@ final class RootView: NSView {
             updateEmptyHint()
         case .toast:
             updateToast()
+        case .nav: progress.update(store)
         case .agent:
             agentGlow.setActive(store.agentActingOnVisibleTab)
         case .dragOverPage:
@@ -171,6 +174,7 @@ final class RootView: NSView {
         elsewhereHint.frame = card.bounds
         dropPreview.frame = card.bounds
         let page = store.webContainer.pageArea
+        progress.layout(in: page)
         agentGlow.frame = card.bounds
         agentGlow.cornerRadius = card.isCard ? card.cornerRadius : 0
         devToolbar.frame = NSRect(x: 0, y: card.bounds.height - DevToolbarView.height,
@@ -366,11 +370,7 @@ final class RootView: NSView {
     private func updateToast() {
         if let current = store.toast {
             toast.configure(current)
-            if let commandBar {
-                addSubview(toast, positioned: .below, relativeTo: commandBar)
-            } else {
-                addSubview(toast, positioned: .above, relativeTo: nil)
-            }
+            addSubview(toast, positioned: commandBar == nil ? .above : .below, relativeTo: commandBar)
             let shown = toast.frame
             layoutToast()
             let final = toast.frame

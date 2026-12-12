@@ -741,7 +741,10 @@ impl State {
             .filter(|id| Some(*id) != visible)
             .filter(|id| {
                 self.tabs.get(id).is_some_and(|t| {
-                    !t.audible && !self.stays_awake(t) && now.saturating_sub(t.last_active_ms) >= after_ms
+                    !t.audible
+                        && !t.page.editing
+                        && !self.stays_awake(t)
+                        && now.saturating_sub(t.last_active_ms) >= after_ms
                 })
             })
             .collect()

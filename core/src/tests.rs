@@ -795,6 +795,19 @@ fn only_so_many_closes_are_remembered() {
 }
 
 #[test]
+fn idle_drafts_are_only_archived_after_editing_ends() {
+    let mut s = State::new_default();
+    let sp = home(&s);
+    let draft = s.open_tab(sp, "https://editor.example", false, 0).unwrap();
+    s.open_tab(sp, "https://active.example", true, 0).unwrap();
+    s.policy.archive_after_hours = 1;
+    s.tabs.get_mut(&draft).unwrap().page.editing = true;
+    assert!(s.archive_by_policy(3_600_000).is_empty());
+    s.tabs.get_mut(&draft).unwrap().page.editing = false;
+    assert_eq!(s.archive_by_policy(3_600_000), vec![draft]);
+}
+
+#[test]
 fn idle_today_tabs_are_archived_by_policy_and_restorable() {
     let hour = 3_600_000;
     let mut s = State::new_default();

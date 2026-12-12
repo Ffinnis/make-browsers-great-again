@@ -131,7 +131,6 @@ private final class SettingsPaneController: NSViewController {
             if case .layout = change { self?.refresh() }
             if case .update = change { self?.refresh() }
         }
-        refresh()
     }
 
     override func viewWillAppear() {
@@ -184,6 +183,7 @@ private final class SettingsPaneController: NSViewController {
         }
 
         return [
+            [label("Default browser:"), DefaultBrowserControl()],
             [label("Sidebar:"), layout],
             [label("Sidebar colour:"), colour],
             [NSGridCell.emptyContentView, matchPage],

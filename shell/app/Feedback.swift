@@ -1,6 +1,55 @@
 import AppKit
 
 @MainActor
+final class PageLoadProgress {
+    private let line = FillLayer()
+    private var tab: UInt64?
+
+    init(store: BrowserStore) {
+        line.anchorPoint = .zero
+        line.zPosition = 3
+        line.opacity = 0
+        store.webContainer.layer?.addSublayer(line)
+        update(store)
+    }
+
+    func layout(in page: NSRect) {
+        line.position = page.origin
+        line.bounds.size = NSSize(width: page.width, height: 2)
+    }
+
+    func update(_ store: BrowserStore) {
+        if tab != store.visibleTabID {
+            line.removeAllAnimations()
+            line.opacity = 0
+            tab = store.visibleTabID
+        }
+        if store.nav.isLoading {
+            if line.opacity == 0 {
+                line.removeAllAnimations()
+                line.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+                line.transform = CATransform3DMakeScale(0.01, 1, 1)
+                line.opacity = 1
+            }
+            FillLayer.animated(Motion.quick) {
+                line.transform = CATransform3DMakeScale(max(0.01, store.nav.progress), 1, 1)
+            }
+        } else if line.opacity > 0 {
+            FillLayer.animated(Motion.quick) { line.transform = CATransform3DIdentity }
+            line.opacity = 0
+            guard !Motion.reduced else { return }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1
+            fade.toValue = 0
+            fade.beginTime = CACurrentMediaTime() + Motion.quick.duration
+            fade.fillMode = .backwards
+            fade.duration = Motion.fade.duration
+            line.add(fade, forKey: "opacity")
+        }
+    }
+}
+
+@MainActor
 final class ToastView: FlippedView {
     private let store: BrowserStore
     private let fill = FillLayer()

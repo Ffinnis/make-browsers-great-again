@@ -1,6 +1,7 @@
 #import "MBEngine.h"
 
 #include <fcntl.h>
+#include <os/log.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
@@ -161,6 +162,8 @@ constexpr char kMediaProbeScript[] =
     "if(e.checked!==e.defaultChecked)d=true;}else if(['hidden','submit',"
     "'button','reset','image','file','search'].indexOf(e.type)<0&&"
     "e.value!==''&&e.value!==e.defaultValue)d=true;});"
+    "var a=document.activeElement;"
+    "if(a&&a.isContentEditable&&a.textContent.trim())d=true;"
     "console.debug('__mbga_page:'+Math.round(scrollY)+':'+(d?1:0));"
     "console.debug('__mbga_media:'+(p?1:0));}catch(e){}})();";
 
@@ -2254,6 +2257,7 @@ class WebClient : public BaseClient,
 
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     closed_ = true;
+    DismissHangSheet();
     CancelDeferredLoad();
     [view_ engineDidCloseBrowser];
     BrowserGone();
@@ -2582,6 +2586,15 @@ class WebClient : public BaseClient,
       result.level = MBConnectionSecuritySecure;
     }
     return result;
+  }
+
+  void OnLoadingProgressChange(CefRefPtr<CefBrowser> browser,
+                               double progress) override {
+    MBWebView* view = view_;
+    if ([view.delegate
+            respondsToSelector:@selector(webView:didChangeProgress:)]) {
+      [view.delegate webView:view didChangeProgress:progress];
+    }
   }
 
   void OnLoadingStateChange(CefRefPtr<CefBrowser> browser,
@@ -3402,11 +3415,66 @@ class WebClient : public BaseClient,
     return true;
   }
 
+  bool OnRenderProcessUnresponsive(
+      CefRefPtr<CefBrowser> browser,
+      CefRefPtr<CefUnresponsiveProcessCallback> callback) override {
+    MBWebView* view = view_;
+    NSWindow* window = view.window;
+    if (!window.isVisible || window.isMiniaturized || window.attachedSheet ||
+        view.isHiddenOrHasHiddenAncestor || NSIsEmptyRect(view.visibleRect) ||
+        view.closing || MBEngine.isQuitting || hang_sheet_) {
+      callback->Wait();
+      return true;
+    }
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = @"Page Unresponsive";
+    alert.informativeText =
+        @"You can wait for it to become responsive or reload the page.";
+    [alert addButtonWithTitle:@"Wait"];
+    [alert addButtonWithTitle:@"Reload"];
+    hang_sheet_ = alert.window;
+    hang_callback_ = callback;
+    CefRefPtr<WebClient> client(this);
+    __weak NSWindow* sheet = hang_sheet_;
+    [alert beginSheetModalForWindow:window
+                  completionHandler:^(NSModalResponse response) {
+                    if (!client->hang_sheet_ || client->hang_sheet_ != sheet) {
+                      return;
+                    }
+                    auto pending = client->hang_callback_;
+                    client->hang_callback_ = nullptr;
+                    client->hang_sheet_ = nil;
+                    if (response == NSAlertFirstButtonReturn) {
+                      pending->Wait();
+                    } else if (response == NSAlertSecondButtonReturn) {
+                      pending->Terminate();
+                    }
+                  }];
+    return true;
+  }
+
+  void DismissHangSheet() {
+    NSWindow* sheet = hang_sheet_;
+    hang_sheet_ = nil;
+    hang_callback_ = nullptr;
+    [sheet.sheetParent endSheet:sheet returnCode:NSModalResponseAbort];
+  }
+
+  void OnRenderProcessResponsive(CefRefPtr<CefBrowser> browser) override {
+    DismissHangSheet();
+  }
+
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
                                  TerminationStatus status,
                                  int error_code,
                                  const CefString& error_string) override {
+    DismissHangSheet();
     MBWebView* view = view_;
+    os_log_error(OS_LOG_DEFAULT,
+                 "Renderer terminated: tab=%{public}llu status=%{public}d "
+                 "code=%{public}d error=%{private}@",
+                 view.tabID, static_cast<int>(status), error_code,
+                 ToNS(error_string));
     [view.delegate webViewRendererDidTerminate:view];
   }
 
@@ -3743,6 +3811,8 @@ class WebClient : public BaseClient,
 
  private:
   __weak MBWebView* view_;
+  NSWindow* hang_sheet_ = nil;
+  CefRefPtr<CefUnresponsiveProcessCallback> hang_callback_;
   std::vector<std::string> extension_items_;
   NSDictionary* menu_context_ = nil;
   CefRefPtr<CefRegistration> devtools_;
@@ -4616,6 +4686,12 @@ class CookieKeys : public CefCookieVisitor {
   }
 }
 
+- (NSInteger)zoomPercentage {
+  return _browser
+             ? llround(pow(1.2, _browser->GetHost()->GetZoomLevel()) * 100.0)
+             : 100;
+}
+
 - (void)zoomIn {
   if (_browser) {
     _browser->GetHost()->Zoom(CEF_ZOOM_COMMAND_IN);
@@ -5167,6 +5243,7 @@ class CookieKeys : public CefCookieVisitor {
   if (_closing) {
     return;
   }
+  _client->DismissHangSheet();
   if (DebugEvents()) {
     NSLog(@"tab %llu: close requested (frozen=%d, browser=%d)", _tabID, _frozen,
           _browser != nullptr);
@@ -5190,6 +5267,7 @@ class CookieKeys : public CefCookieVisitor {
     reply(YES);
     return;
   }
+  _client->DismissHangSheet();
   if (_closeReply) {
     void (^previous)(BOOL) = _closeReply;
     _closeReply = ^(BOOL closed) {

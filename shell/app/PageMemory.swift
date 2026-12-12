@@ -1,6 +1,37 @@
 import AppKit
 
+struct NavState: Equatable {
+    var isLoading = false
+    var progress = 0.0
+    var canGoBack = false
+    var canGoForward = false
+    private var lastTermination: ContinuousClock.Instant?
+
+    mutating func recordTermination() -> Bool {
+        let now = ContinuousClock.now
+        defer { lastTermination = now }
+        return lastTermination.map { now - $0 < .seconds(15) } ?? false
+    }
+}
+
 extension BrowserStore {
+    func goBack() { visibleView.map(goBack) }
+    func goForward() { visibleView.map(goForward) }
+    func reloadOrStop() {
+        if nav.isLoading { visibleView?.stopLoading() } else { visibleView?.reload() }
+    }
+    func reload() { visibleView?.reload() }
+    func reloadIgnoringCache() { visibleView?.reloadIgnoringCache() }
+    func zoomIn() { zoom { $0.zoomIn() } }
+    func zoomOut() { zoom { $0.zoomOut() } }
+    func resetZoom() { zoom { $0.resetZoom() } }
+
+    private func zoom(_ change: (MBWebView) -> Void) {
+        guard let view = visibleView else { return }
+        change(view)
+        showToast(Toast(message: "\(view.zoomPercentage)%", symbol: "magnifyingglass"), duration: 1.2)
+    }
+
     func goBack(_ view: MBWebView) {
         if view.canGoBack { return view.goBack() }
         guard let current = core.tab(id: view.tabID)?.url,
@@ -13,10 +44,14 @@ extension BrowserStore {
         if let url = core.popRestoredForward(id: view.tabID) { view.loadURL(url) }
     }
 
-    func adjustedNav(_ tabID: UInt64, _ state: NavState) -> NavState {
+    func adjustedNav(_ tabID: UInt64, loading: Bool, back: Bool, forward: Bool) -> NavState {
         let restored = core.restoredNav(id: tabID)
-        return NavState(isLoading: state.isLoading, canGoBack: state.canGoBack || restored.back,
-                        canGoForward: state.canGoForward || restored.forward)
+        var state = navStates[tabID] ?? NavState()
+        state.isLoading = loading
+        if !loading { state.progress = 0 }
+        state.canGoBack = back || restored.back
+        state.canGoForward = forward || restored.forward
+        return state
     }
 
     func rememberPage(_ view: MBWebView) {

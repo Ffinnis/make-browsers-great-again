@@ -1,11 +1,5 @@
 import AppKit
 
-struct NavState: Equatable {
-    var isLoading = false
-    var canGoBack = false
-    var canGoForward = false
-}
-
 enum SidebarLayout: String, CaseIterable {
     case full, compact, focus
 
@@ -92,7 +86,7 @@ final class BrowserStore: NSObject {
     }
     private(set) var snapshotAnimation: Motion.Curve?
     private(set) var nav = NavState() {
-        didSet { if nav != oldValue { changed(.nav) } }
+        didSet { if nav != oldValue || lastVisibleTab != visibleTabID { changed(.nav) } }
     }
     var commandBar: CommandBarMode? {
         didSet {
@@ -657,15 +651,6 @@ final class BrowserStore: NSObject {
 
     var visibleView: MBWebView? { visibleTabID.flatMap { views[$0] } }
 
-    func goBack() { visibleView.map(goBack) }
-    func goForward() { visibleView.map(goForward) }
-    func reloadOrStop() {
-        if nav.isLoading { visibleView?.stopLoading() } else { visibleView?.reload() }
-    }
-    func reload() { visibleView?.reload() }
-    func zoomIn() { visibleView?.zoomIn() }
-    func zoomOut() { visibleView?.zoomOut() }
-    func resetZoom() { visibleView?.resetZoom() }
     func showDevTools() {
         guard DeveloperSettings.usesChromeDevTools else { return toggleInspector() }
         guard let view = visibleView else { return }
@@ -736,8 +721,6 @@ final class BrowserStore: NSObject {
         changed(.inspector)
         if force { changed(.developer) }
     }
-
-    func reloadIgnoringCache() { visibleView?.reloadIgnoringCache() }
 
     func copyVisibleURL() {
         if let url = visibleTab?.url { copyLink(url) }
@@ -1552,8 +1535,17 @@ extension BrowserStore: MBWebViewDelegate {
         MainActor.assumeIsolated {
             guard isCurrent(view) else { return }
             if loading, navStates[view.tabID]?.isLoading != true { consoleLogs[view.tabID] = nil }
-            let state = adjustedNav(view.tabID, NavState(isLoading: loading, canGoBack: canGoBack, canGoForward: canGoForward))
+            let state = adjustedNav(view.tabID, loading: loading, back: canGoBack, forward: canGoForward)
             if navStates[view.tabID]?.isLoading != loading { extensions.setNeedsSync() }
+            navStates[view.tabID] = state
+            if view.tabID == visibleTabID { nav = state }
+        }
+    }
+
+    nonisolated func webView(_ view: MBWebView, didChangeProgress progress: Double) {
+        MainActor.assumeIsolated {
+            guard isCurrent(view), var state = navStates[view.tabID], state.isLoading else { return }
+            state.progress = progress
             navStates[view.tabID] = state
             if view.tabID == visibleTabID { nav = state }
         }
@@ -1646,7 +1638,13 @@ extension BrowserStore: MBWebViewDelegate {
         MainActor.assumeIsolated {
             guard isCurrent(view) else { return }
             if view.tabID == visibleTabID {
-                view.reload()
+                let repeated = navStates[view.tabID, default: NavState()].recordTermination()
+                webView(view, didChangeLoading: false, canGoBack: view.canGoBack, canGoForward: view.canGoForward)
+                if repeated {
+                    showToast(Toast(message: "This page crashed — press ⌘R to reload", symbol: "exclamationmark.triangle"))
+                } else {
+                    view.reload()
+                }
             } else {
                 destroyView(view.tabID)
                 core.setLive(id: view.tabID, live: false)

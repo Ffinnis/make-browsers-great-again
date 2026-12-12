@@ -69,6 +69,7 @@ typedef void (^MBCredentialsHandler)(
                     frame:(NSString*)frameID;
 
 @optional
+- (void)webView:(MBWebView*)view didChangeProgress:(double)progress;
 - (void)webView:(MBWebView*)view
     didFindMatches:(NSInteger)count
             active:(NSInteger)active
@@ -288,6 +289,7 @@ typedef void (^MBExtensionBridge)(NSString* profilePath,
 - (void)goBy:(NSInteger)offset;
 - (NSArray<MBNavigationEntry*>*)navigationEntries:(NSInteger*)current;
 - (void)saveURLAs:(NSString*)url;
+@property(nonatomic, readonly) NSInteger zoomPercentage;
 - (void)zoomIn;
 - (void)zoomOut;
 - (void)resetZoom;
