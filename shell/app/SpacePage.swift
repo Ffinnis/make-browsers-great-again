@@ -88,7 +88,7 @@ final class SpacePageView: FlippedView, NSTableViewDataSource, NSTableViewDelega
         table.delegate = self
         table.target = self
         table.action = #selector(rowClicked)
-        table.registerForDraggedTypes([.sidebarItem, .URL])
+        table.registerForDraggedTypes([.sidebarItem, .URL, .fileURL])
         table.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
         table.draggingDestinationFeedbackStyle = .gap
@@ -357,14 +357,7 @@ final class SpacePageView: FlippedView, NSTableViewDataSource, NSTableViewDelega
                    dropOperation: NSTableView.DropOperation) -> Bool {
         lastDropSpot = nil
         guard let (target, index) = dropTarget(row: row, operation: dropOperation) else { return false }
-        if let id = draggedItemID(info) {
-            store.drop(id, on: target, index: index)
-            return true
-        }
-        guard let url = info.draggingPasteboard.string(forType: .URL) ?? info.draggingPasteboard.string(forType: .string)
-        else { return false }
-        store.dropURL(url, on: target, index: index)
-        return true
+        return store.drop(info.draggingPasteboard, on: target, index: index)
     }
 
     private func draggedItemID(_ info: NSDraggingInfo) -> UInt64? {
@@ -429,8 +422,16 @@ final class SidebarTableView: NSTableView {
         showingWindow = overPage
     }
 
+    override func otherMouseDown(with event: NSEvent) {
+        let index = row(at: convert(event.locationInWindow, from: nil))
+        guard event.buttonNumber == 2, index >= 0, let view = rowView(atRow: index, makeIfNecessary: false) as? SidebarRowView,
+              let tab = view.row.tabData?.tab else { return super.otherMouseDown(with: event) }
+        store?.closeAsking(tab.id)
+    }
+
     override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool {
-        responder is NSButton || responder is NSTextField ? true : super.validateProposedFirstResponder(responder, for: event)
+        if responder is NSButton || responder is NSTextField || responder is EqualizerView { return true }
+        return super.validateProposedFirstResponder(responder, for: event)
     }
 }
 
@@ -439,7 +440,7 @@ final class SidebarRowView: NSTableRowView {
     private let fill = FillLayer()
     private var hovering = false
     private var area: NSTrackingArea?
-    private var row: SidebarRow = .newTab
+    fileprivate private(set) var row: SidebarRow = .newTab
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -593,9 +594,8 @@ final class TabCellView: NSTableCellView, HoverAware {
         let showClose = hovering && (!data.pinned || data.tab.live)
         close.setVisible(showClose, animated: animated)
         badge.setVisible(!showClose && data.inLittleWindow, animated: animated)
-        let audible = !showClose && !data.inLittleWindow && data.tab.audible
-        equalizer.setVisible(audible, animated: animated)
-        equalizer.playing = audible && !data.mediaPaused && !data.tab.muted
+        equalizer.isHidden = !data.tab.audible && !data.tab.muted
+        equalizer.playing = data.tab.audible && !data.mediaPaused && !data.tab.muted
         equalizer.showMuted(data.tab.muted)
         needsLayout = true
         effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -610,12 +610,10 @@ final class TabCellView: NSTableCellView, HoverAware {
         favicon.frame = NSRect(x: leading, y: midY - 8, width: 16, height: 16)
         close.frame = NSRect(x: bounds.width - 26, y: midY - 10, width: 20, height: 20)
         badge.frame = NSRect(x: bounds.width - 24, y: midY - 7, width: 16, height: 14)
-        equalizer.frame = NSRect(x: bounds.width - 22, y: midY - 5.5, width: 12, height: 11)
+        let occupied = data.map { (hovering && (!$0.pinned || $0.tab.live)) || $0.inLittleWindow } ?? false
+        let trailing: CGFloat = (occupied ? 30 : 8) + (equalizer.isHidden ? 0 : 20)
+        equalizer.frame = NSRect(x: bounds.width - trailing + 6, y: midY - 5.5, width: 12, height: 11)
         let titleX = leading + 24
-        let showsAccessory = data.map { d in
-            (hovering && (!d.pinned || d.tab.live)) || d.inLittleWindow || d.tab.audible
-        } ?? false
-        let trailing = showsAccessory ? 30.0 : 8.0
         title.frame = NSRect(x: titleX, y: midY - 8, width: max(bounds.width - titleX - trailing, 0), height: 16)
     }
 }

@@ -22,6 +22,7 @@ final class SidebarView: FlippedView {
         bottom = SidebarBottomBar(store: store)
         shownSpace = store.snapshot.activeSpace
         super.init(frame: .zero)
+        registerForDraggedTypes([.URL, .fileURL])
         for view in [toolbar, address, favorites, pager, player, updateCard, bottom] as [NSView] { addSubview(view) }
         player.isHidden = store.mediaTab == nil
         updateCard.isHidden = Self.readyUpdate == nil
@@ -32,6 +33,14 @@ final class SidebarView: FlippedView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        sender.draggingPasteboard.types?.contains(.sidebarItem) == true ? [] : .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        store.drop(sender.draggingPasteboard, on: .today(spaceId: store.activeSpace.id), index: 0)
+    }
 
     private func handle(_ change: StoreChange) {
         switch change {
@@ -166,6 +175,8 @@ private final class SidebarToolbarView: WindowDragView {
         super.init(frame: .zero)
         back.menuSource = { [weak store] show in store?.navigationMenu(back: true, show) }
         forward.menuSource = { [weak store] show in store?.navigationMenu(back: false, show) }
+        back.alternateAction = { store.openHistoryEntry(back: true) }
+        forward.alternateAction = { store.openHistoryEntry(back: false) }
         toggle.toolTip = "Focus Mode  ⌘S"
         for view in [toggle, back, forward, reload, extensions] as [NSView] { addSubview(view) }
         update()
@@ -314,7 +325,7 @@ private final class FavoritesGridView: FlippedView {
         layer?.addSublayer(caret)
         hint.configure("Drop to add to Favorites", visible: true)
         addSubview(hint)
-        registerForDraggedTypes([.sidebarItem, .URL])
+        registerForDraggedTypes([.sidebarItem, .URL, .fileURL])
         update()
     }
 
@@ -432,15 +443,7 @@ private final class FavoritesGridView: FlippedView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let index = insertionIndex(at: convert(sender.draggingLocation, from: nil))
         showCaret(at: nil)
-        let target = DropTarget.favorites(profileId: space.profileId)
-        if let id = sender.draggingPasteboard.string(forType: .sidebarItem).flatMap(UInt64.init) {
-            guard store.core.tab(id: id) != nil else { return false }
-            store.drop(id, on: target, index: index)
-            return true
-        }
-        guard let url = sender.draggingPasteboard.string(forType: .URL) else { return false }
-        store.dropURL(url, on: target, index: index)
-        return true
+        return store.drop(sender.draggingPasteboard, on: .favorites(profileId: space.profileId), index: index)
     }
 }
 
@@ -507,6 +510,11 @@ private final class FavoriteTileView: HoverView, NSDraggingSource {
     override func mouseDown(with event: NSEvent) {
         downEvent = event
         dragging = false
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard event.buttonNumber == 2, let tab else { return super.otherMouseDown(with: event) }
+        store.closeAsking(tab.id)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -669,12 +677,13 @@ private final class SpacePagerView: FlippedView {
 
 private final class SidebarBottomBar: FlippedView {
     private let store: BrowserStore
-    private let downloads = DownloadsButton()
+    private let downloads: DownloadsButton
     private let add: SymbolButton
     private var dots: [SpaceDotView] = []
 
     init(store: BrowserStore) {
         self.store = store
+        downloads = DownloadsButton(center: store.downloads)
         add = SymbolButton("plus")
         super.init(frame: .zero)
         add.action = { [weak add] in
@@ -755,7 +764,7 @@ private final class SpaceDotView: HoverView {
         }
         dot.cornerRadius = 2.5
         layer?.addSublayer(dot)
-        registerForDraggedTypes([.sidebarItem, .URL])
+        registerForDraggedTypes([.sidebarItem, .URL, .fileURL])
     }
 
     @available(*, unavailable)
@@ -878,15 +887,7 @@ private final class SpaceDotView: HoverView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         setDropping(false)
         guard let space else { return false }
-        let target = DropTarget.today(spaceId: space.id)
-        if let id = sender.draggingPasteboard.string(forType: .sidebarItem).flatMap(UInt64.init) {
-            guard store.core.tab(id: id) != nil else { return false }
-            store.drop(id, on: target, index: 0)
-            return true
-        }
-        guard let url = sender.draggingPasteboard.string(forType: .URL) else { return false }
-        store.dropURL(url, on: target, index: 0)
-        return true
+        return store.drop(sender.draggingPasteboard, on: .today(spaceId: space.id), index: 0)
     }
 }
 

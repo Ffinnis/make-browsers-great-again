@@ -66,7 +66,7 @@ final class HistoryMenu: NSObject, NSMenuDelegate {
     }
 
     @objc func showDownloads(_ sender: Any?) {
-        if let window = store?.window { DownloadsButton.toggle(in: window) }
+        if let store { DownloadsButton.toggle(in: store) }
     }
 
     @objc func openFile(_ sender: Any?) {

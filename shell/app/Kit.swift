@@ -245,6 +245,7 @@ extension NSImage {
 
 final class SymbolButton: HoverView {
     var action: (() -> Void)?
+    var alternateAction: (() -> Void)?
     var menuSource: ((@escaping (NSMenu) -> Void) -> Void)?
     private var pressTimer: Timer?
     private var showedMenu = false
@@ -301,7 +302,13 @@ final class SymbolButton: HoverView {
         pressTimer = nil
         guard isEnabled else { return }
         alphaValue = 0.8
-        if !showedMenu, bounds.contains(convert(event.locationInWindow, from: nil)) { action?() }
+        guard !showedMenu, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        if event.modifierFlags.contains(.command), let alternateAction { alternateAction() } else { action?() }
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard event.buttonNumber == 2, let alternateAction else { return super.otherMouseDown(with: event) }
+        if isEnabled { alternateAction() }
     }
 
     override func rightMouseDown(with event: NSEvent) {

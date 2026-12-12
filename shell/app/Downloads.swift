@@ -1,9 +1,14 @@
 import AppKit
 import UniformTypeIdentifiers
 
+extension BrowserStore {
+    var downloads: DownloadCenter { isPrivate ? .privateDownloads : .regular }
+}
+
 @MainActor
 final class DownloadCenter {
-    static let shared = DownloadCenter()
+    static let regular = DownloadCenter(isPrivate: false)
+    static let privateDownloads = DownloadCenter(isPrivate: true)
 
     enum Event { case changed, started, finished }
 
@@ -12,6 +17,7 @@ final class DownloadCenter {
         let handle: @MainActor (Event) -> Void
     }
 
+    private let isPrivate: Bool
     private var core: BrowserCore?
     private var coreIDs: [UInt32: UInt64] = [:]
     private var engineIDs: [UInt64: UInt32] = [:]
@@ -21,13 +27,17 @@ final class DownloadCenter {
     private var notifyTimer: Timer?
     private var persistTimer: Timer?
 
-    private init() {}
+    private init(isPrivate: Bool) { self.isPrivate = isPrivate }
 
-    func start(core: BrowserCore) {
-        self.core = core
-        items = core.downloads()
-        MBEngine.setDownloadHandler { [weak self] download in
-            MainActor.assumeIsolated { self?.receive(download) }
+    static func start(core: BrowserCore) {
+        for center in [regular, privateDownloads] {
+            center.core = core
+            center.refresh()
+        }
+        MBEngine.setDownloadHandler { download in
+            MainActor.assumeIsolated {
+                (download.ephemeral ? privateDownloads : regular).receive(download)
+            }
         }
     }
 
@@ -63,7 +73,7 @@ final class DownloadCenter {
     }
 
     func clear() {
-        core?.clearDownloads()
+        core?.clearDownloads(ephemeral: isPrivate)
         reload(.changed)
     }
 
@@ -84,38 +94,41 @@ final class DownloadCenter {
             engineIDs[id] = nil
             speeds[id] = nil
         }
-        if started {
-            reload(.started)
+        if !started, before == nil { return }
+        if started || state == .done {
+            reload(state == .done ? .finished : .started)
+            if let store = BrowserStore.front, store.isPrivate == isPrivate, store.layout != .full,
+               let item = items.first(where: { $0.id == id }) {
+                let action = state == .done ? "Downloaded" : "Downloading"
+                store.showToast(Toast(message: "\(action) “\(item.name)”", symbol: "arrow.down.circle"), duration: 2.5)
+            }
         } else if before != state {
-            reload(state == .done ? .finished : .changed)
+            reload(.changed)
         } else {
             scheduleNotify()
         }
     }
 
     private func reload(_ event: Event) {
+        refresh(event)
+        if !isPrivate { schedulePersist() }
+    }
+
+    func refresh(_ event: Event = .changed) {
         guard let core else { return }
         notifyTimer?.invalidate()
         notifyTimer = nil
-        items = core.downloads()
-        schedulePersist()
+        items = core.downloads(ephemeral: isPrivate)
         notify(event)
     }
 
     private func scheduleNotify() {
         guard notifyTimer == nil else { return }
         let timer = Timer(timeInterval: 0.25, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.flush() }
+            MainActor.assumeIsolated { self?.refresh() }
         }
         RunLoop.main.add(timer, forMode: .common)
         notifyTimer = timer
-    }
-
-    private func flush() {
-        guard let core else { return }
-        notifyTimer = nil
-        items = core.downloads()
-        notify(.changed)
     }
 
     private func schedulePersist() {
@@ -173,6 +186,7 @@ extension Download {
 }
 
 final class DownloadsButton: HoverView {
+    private let center: DownloadCenter
     private let imageView = NSImageView()
     private let fill = FillLayer()
     private let track = CAShapeLayer()
@@ -180,7 +194,8 @@ final class DownloadsButton: HoverView {
     private var popover: NSPopover?
     private var showingProgress = false
 
-    init() {
+    init(center: DownloadCenter) {
+        self.center = center
         super.init(frame: NSRect(x: 0, y: 0, width: 28, height: 24))
         toolTip = "Downloads"
         fill.cornerRadius = 6
@@ -196,7 +211,7 @@ final class DownloadsButton: HoverView {
             layer?.addSublayer(shape)
         }
         alphaValue = 0.8
-        DownloadCenter.shared.observe(self) { [weak self] event in self?.handle(event) }
+        center.observe(self) { [weak self] event in self?.handle(event) }
         update()
     }
 
@@ -206,11 +221,9 @@ final class DownloadsButton: HoverView {
     private func handle(_ event: DownloadCenter.Event) {
         update()
         if event != .changed { bounce() }
-        if event == .started { announce() }
     }
 
     private func update() {
-        let center = DownloadCenter.shared
         let busy = !center.active.isEmpty
         if busy != showingProgress || imageView.image == nil {
             showingProgress = busy
@@ -250,12 +263,6 @@ final class DownloadsButton: HoverView {
         bounce.keyTimes = [0, 0.35, 0.7, 1]
         bounce.duration = 0.4
         layer.add(bounce, forKey: "bounce")
-    }
-
-    private func announce() {
-        guard let store = BrowserStore.front, store.layout != .full,
-              let download = DownloadCenter.shared.items.first else { return }
-        store.showToast(Toast(message: "Downloading “\(download.name)”", symbol: "arrow.down.circle"), duration: 2.5)
     }
 
     override func layout() {
@@ -302,7 +309,8 @@ final class DownloadsButton: HoverView {
         if bounds.contains(convert(event.locationInWindow, from: nil)) { toggle() }
     }
 
-    static func toggle(in window: NSWindow) {
+    static func toggle(in store: BrowserStore) {
+        guard let window = store.window else { return }
         if let button = window.contentView?.firstSubview(of: Self.self), !button.isHiddenOrHasHiddenAncestor,
            button.visibleRect.width > 0 {
             button.toggle()
@@ -312,7 +320,7 @@ final class DownloadsButton: HoverView {
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = !Motion.reduced
-        popover.contentViewController = DownloadsViewController { [weak popover] in popover?.close() }
+        popover.contentViewController = DownloadsViewController(center: store.downloads) { [weak popover] in popover?.close() }
         let anchor = NSRect(x: content.bounds.maxX - 60, y: content.isFlipped ? 8 : content.bounds.maxY - 8,
                             width: 1, height: 1)
         popover.show(relativeTo: anchor, of: content, preferredEdge: content.isFlipped ? .maxY : .minY)
@@ -326,7 +334,7 @@ final class DownloadsButton: HoverView {
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = !Motion.reduced
-        popover.contentViewController = DownloadsViewController { [weak popover] in popover?.close() }
+        popover.contentViewController = DownloadsViewController(center: center) { [weak popover] in popover?.close() }
         self.popover = popover
         needsDisplay = true
         popover.show(relativeTo: bounds, of: self, preferredEdge: .minY)

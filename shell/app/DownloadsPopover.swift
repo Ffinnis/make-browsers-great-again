@@ -2,6 +2,7 @@ import AppKit
 
 @MainActor
 final class DownloadsViewController: NSViewController {
+    private let center: DownloadCenter
     private let close: () -> Void
     private let heading = Label.make("Downloads", size: 13, weight: .semibold)
     private let clear = NSButton(title: "Clear", target: nil, action: nil)
@@ -16,7 +17,8 @@ final class DownloadsViewController: NSViewController {
     private static let headerHeight: CGFloat = 40
     private static let visibleRows = 6
 
-    init(close: @escaping () -> Void) {
+    init(center: DownloadCenter, close: @escaping () -> Void) {
+        self.center = center
         self.close = close
         super.init(nibName: nil, bundle: nil)
     }
@@ -29,7 +31,7 @@ final class DownloadsViewController: NSViewController {
         clear.bezelStyle = .accessoryBarAction
         clear.controlSize = .small
         clear.font = Theme.font(11, .medium)
-        clear.onAction { DownloadCenter.shared.clear() }
+        clear.onAction { [center] in center.clear() }
         clear.toolTip = "Remove finished downloads from the list"
         folder.toolTip = "Show Downloads Folder"
         folder.action = { [close] in
@@ -45,12 +47,12 @@ final class DownloadsViewController: NSViewController {
         scroll.documentView = list
         for view in [heading, clear, folder, empty, scroll] as [NSView] { root.addSubview(view) }
         view = root
-        DownloadCenter.shared.observe(self) { [weak self] _ in self?.update() }
+        center.observe(self) { [weak self] _ in self?.update() }
         update()
     }
 
     private func update() {
-        let items = DownloadCenter.shared.items
+        let items = center.items
         let ids = Set(items.map(\.id))
         for (id, row) in rows where !ids.contains(id) {
             row.removeFromSuperview()
@@ -58,12 +60,12 @@ final class DownloadsViewController: NSViewController {
         }
         for (index, item) in items.enumerated() {
             let row = rows[item.id] ?? {
-                let row = DownloadRowView(close: close)
+                let row = DownloadRowView(center: center, close: close)
                 rows[item.id] = row
                 list.addSubview(row)
                 return row
             }()
-            row.configure(item, speed: DownloadCenter.shared.speeds[item.id])
+            row.configure(item, speed: center.speeds[item.id])
             row.frame = NSRect(x: 6, y: CGFloat(index) * Self.rowHeight, width: Self.width - 12, height: Self.rowHeight)
         }
         clear.isEnabled = items.contains { $0.state != .running && $0.state != .paused }
@@ -94,6 +96,7 @@ final class DownloadsViewController: NSViewController {
 }
 
 private final class DownloadRowView: HoverView, NSDraggingSource {
+    private let center: DownloadCenter
     private let close: () -> Void
     private let icon = NSImageView()
     private let name = Label.make("", size: 12.5, weight: .medium)
@@ -106,7 +109,8 @@ private final class DownloadRowView: HoverView, NSDraggingSource {
     private var item: Download?
     private var dragStart: NSPoint?
 
-    init(close: @escaping () -> Void) {
+    init(center: DownloadCenter, close: @escaping () -> Void) {
+        self.center = center
         self.close = close
         super.init(frame: .zero)
         fill.cornerRadius = 8
@@ -144,11 +148,11 @@ private final class DownloadRowView: HoverView, NSDraggingSource {
         case .running, .paused:
             primary.setSymbol("xmark", size: 11)
             primary.toolTip = "Cancel"
-            primary.action = { DownloadCenter.shared.cancel(item.id) }
+            primary.action = { [center] in center.cancel(item.id) }
             let paused = item.state == .paused
             secondary.setSymbol(paused ? "play.fill" : "pause.fill", size: 10)
             secondary.toolTip = paused ? "Resume" : "Pause"
-            secondary.action = { paused ? DownloadCenter.shared.resume(item.id) : DownloadCenter.shared.pause(item.id) }
+            secondary.action = { [center] in paused ? center.resume(item.id) : center.pause(item.id) }
         case .done where item.fileExists:
             primary.setSymbol("magnifyingglass", size: 11)
             primary.toolTip = "Show in Finder"
@@ -156,7 +160,7 @@ private final class DownloadRowView: HoverView, NSDraggingSource {
         case .done, .failed, .canceled:
             primary.setSymbol("xmark", size: 11)
             primary.toolTip = "Remove from List"
-            primary.action = { DownloadCenter.shared.remove(item.id) }
+            primary.action = { [center] in center.remove(item.id) }
         }
         updateButtons()
     }
@@ -279,9 +283,9 @@ private final class DownloadRowView: HoverView, NSDraggingSource {
         }
         menu.addItem(.separator())
         if isActive {
-            menu.add("Cancel Download") { DownloadCenter.shared.cancel(item.id) }
+            menu.add("Cancel Download") { [center] in center.cancel(item.id) }
         } else {
-            menu.add("Remove from List") { DownloadCenter.shared.remove(item.id) }
+            menu.add("Remove from List") { [center] in center.remove(item.id) }
         }
         return menu
     }

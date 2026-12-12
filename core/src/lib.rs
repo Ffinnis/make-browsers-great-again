@@ -655,8 +655,8 @@ impl BrowserCore {
         inner.history_dirty = true;
     }
 
-    pub fn downloads(&self) -> Vec<downloads::Download> {
-        self.lock().downloads.items().to_vec()
+    pub fn downloads(&self, ephemeral: bool) -> Vec<downloads::Download> {
+        self.lock().downloads.items().iter().filter(|d| d.ephemeral == ephemeral).cloned().collect()
     }
 
     pub fn start_download(&self, url: String, path: String, ephemeral: bool) -> u64 {
@@ -679,9 +679,9 @@ impl BrowserCore {
         }
     }
 
-    pub fn clear_downloads(&self) {
+    pub fn clear_downloads(&self, ephemeral: bool) {
         let mut inner = self.lock();
-        if inner.downloads.clear() {
+        if inner.downloads.clear(ephemeral) {
             inner.downloads_dirty = true;
         }
     }

@@ -19,6 +19,7 @@ final class SidebarRail: FlippedView {
         add = SymbolButton("plus") { store.commandBar = .newTab }
         switcher = RailSpaceSwitcher(store: store)
         super.init(frame: .zero)
+        registerForDraggedTypes([.URL, .fileURL])
         toggle.toolTip = "Full Sidebar"
         add.toolTip = "New Tab  ⌘T"
         list.wantsLayer = true
@@ -40,6 +41,14 @@ final class SidebarRail: FlippedView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     private var stale = false
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        sender.draggingPasteboard.types?.contains(.sidebarItem) == true ? [] : .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        store.drop(sender.draggingPasteboard, on: .today(spaceId: store.activeSpace.id), index: 0)
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -125,7 +134,7 @@ private final class RailTabView: HoverView {
         layer?.addSublayer(fill)
         icon.imageScaling = .scaleProportionallyUpOrDown
         icon.contentTintColor = .secondaryLabelColor
-        equalizer.alphaValue = 0.7
+        equalizer.onClick = { [weak self] in if let self, let tab { store.toggleMute(tab.id) } }
         addSubview(icon)
         addSubview(equalizer)
     }
@@ -138,7 +147,8 @@ private final class RailTabView: HoverView {
         self.space = space
         icon.image = FaviconCache.shared.image(for: tab)
         icon.alphaValue = tab.live || space.activeTab == tab.id ? 1 : 0.55
-        equalizer.isHidden = !tab.audible
+        equalizer.isHidden = !tab.audible && !tab.muted
+        equalizer.showMuted(tab.muted)
         equalizer.playing = tab.audible && store.pausedMediaTab != tab.id && !tab.muted
         toolTip = tab.displayTitle
         needsDisplay = true
@@ -162,6 +172,11 @@ private final class RailTabView: HoverView {
     }
 
     override func mouseDown(with event: NSEvent) {}
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard event.buttonNumber == 2, let tab else { return super.otherMouseDown(with: event) }
+        store.closeAsking(tab.id)
+    }
 
     override func mouseUp(with event: NSEvent) {
         guard let tab, let space, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }

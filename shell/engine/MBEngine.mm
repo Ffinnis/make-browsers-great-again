@@ -32,9 +32,10 @@
 
 @interface MBPermissionPrompt : NSObject
 - (instancetype)initWithMessage:(NSString*)message
-                           done:(void (^)(BOOL allowed))done;
+                           done:(void (^)(NSModalResponse response))done;
 - (void)showForView:(NSView*)view;
-- (void)answer:(BOOL)allowed;
+- (void)answer:(NSModalResponse)response;
+- (void)dismiss;
 @property(nonatomic, readonly) BOOL shown;
 @property(nonatomic, readonly) BOOL answered;
 @end
@@ -107,7 +108,7 @@ bool g_reject_drops = false;
 bool g_convert_video = false;
 void (^g_download_handler)(MBDownload* download) = nil;
 std::map<uint32_t, CefRefPtr<CefDownloadItemCallback>> g_downloads;
-std::map<std::pair<std::string, uint32_t>, uint32_t> g_download_ids;
+std::map<std::pair<int, uint32_t>, uint32_t> g_download_ids;
 std::set<uint32_t> g_finished_downloads;
 std::multiset<std::string> g_save_as_urls;
 uint32_t g_last_download = 0;
@@ -413,8 +414,14 @@ class CodecDelivery {
 enum MenuCommand {
   kOpenLinkInNewTab = MENU_ID_USER_FIRST,
   kOpenLinkInNewWindow,
+  kOpenLinkInPrivateWindow,
   kSaveLink,
   kCopyLink,
+  kCopyCleanLink,
+  kReloadFrame,
+  kOpenFrame,
+  kViewFrameSource,
+  kSavePage,
   kOpenImage,
   kSaveImage,
   kCopyImage,
@@ -747,15 +754,17 @@ MBDownloadState DownloadState(CefRefPtr<CefDownloadItem> item) {
   return item->IsPaused() ? MBDownloadStatePaused : MBDownloadStateRunning;
 }
 
-void AskPermission(CefRefPtr<CefBrowser> browser,
-                   const CefString& origin,
-                   NSString* action,
-                   void (^done)(BOOL allowed)) {
+MBPermissionPrompt* PermissionPrompt(const CefString& origin,
+                                     NSString* action,
+                                     void (^done)(NSModalResponse)) {
   NSString* host = [NSURL URLWithString:ToNS(origin)].host ?: ToNS(origin);
-  MBPermissionPrompt* prompt = [[MBPermissionPrompt alloc]
+  return [[MBPermissionPrompt alloc]
       initWithMessage:[NSString
                           stringWithFormat:@"%@ wants to %@", host, action]
                  done:done];
+}
+
+void AskPermission(CefRefPtr<CefBrowser> browser, MBPermissionPrompt* prompt) {
   NSView* browser_view =
       (__bridge NSView*)browser->GetHost()->GetWindowHandle();
   if ([browser_view.superview isKindOfClass:[MBWebView class]]) {
@@ -768,17 +777,19 @@ void AskPermission(CefRefPtr<CefBrowser> browser,
 NSString* DescribeMedia(uint32_t permissions) {
   NSMutableArray* parts = [NSMutableArray array];
   if (permissions & CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE) {
-    [parts addObject:@"camera"];
+    [parts addObject:@"use your camera"];
   }
   if (permissions & CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE) {
-    [parts addObject:@"microphone"];
+    [parts addObject:@"use your microphone"];
   }
-  if (permissions & (CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE |
-                     CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE)) {
-    [parts addObject:@"screen"];
+  bool audio = permissions & CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE;
+  if (permissions & CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE) {
+    [parts addObject:audio ? @"share your screen and system audio"
+                           : @"share your screen"];
+  } else if (audio) {
+    [parts addObject:@"share your system audio"];
   }
-  return [NSString stringWithFormat:@"use your %@",
-                                    [parts componentsJoinedByString:@" and "]];
+  return [parts componentsJoinedByString:@" and "];
 }
 
 std::vector<cef_content_setting_types_t> DeviceSettings(uint32_t permissions) {
@@ -797,20 +808,49 @@ std::vector<cef_content_setting_types_t> DeviceSettings(uint32_t permissions) {
 }
 
 NSString* DescribePrompt(uint32_t permissions) {
-  if (permissions & CEF_PERMISSION_TYPE_GEOLOCATION) {
-    return @"know your location";
-  }
-  if (permissions & CEF_PERMISSION_TYPE_NOTIFICATIONS) {
-    return @"show notifications";
-  }
-  if (permissions &
-      (CEF_PERMISSION_TYPE_CAMERA_STREAM | CEF_PERMISSION_TYPE_MIC_STREAM)) {
-    return @"use your camera or microphone";
-  }
-  if (permissions & CEF_PERMISSION_TYPE_CLIPBOARD) {
-    return @"see text and images copied to the clipboard";
-  }
-  return @"use additional permissions";
+  NSMutableArray* parts = [NSMutableArray array];
+  auto add = [&](uint32_t flag, NSString* action) {
+    if (permissions & flag) [parts addObject:action];
+  };
+  add(CEF_PERMISSION_TYPE_GEOLOCATION, @"know your location");
+  add(CEF_PERMISSION_TYPE_NOTIFICATIONS, @"show notifications");
+  add(CEF_PERMISSION_TYPE_CAMERA_STREAM, @"use your camera");
+  add(CEF_PERMISSION_TYPE_MIC_STREAM, @"use your microphone");
+  add(CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM,
+      @"pan, tilt and zoom your camera");
+  add(CEF_PERMISSION_TYPE_CAPTURED_SURFACE_CONTROL, @"control the shared tab");
+  add(CEF_PERMISSION_TYPE_CLIPBOARD, @"read your clipboard");
+  add(CEF_PERMISSION_TYPE_MIDI_SYSEX,
+      @"send and receive MIDI system exclusive messages");
+  add(CEF_PERMISSION_TYPE_LOCAL_FONTS, @"use fonts installed on your Mac");
+  add(CEF_PERMISSION_TYPE_STORAGE_ACCESS, @"access its cookies and site data");
+  add(CEF_PERMISSION_TYPE_TOP_LEVEL_STORAGE_ACCESS,
+      @"allow embedded sites to access their cookies and site data");
+  add(CEF_PERMISSION_TYPE_DISK_QUOTA, @"store more data on your Mac");
+  add(CEF_PERMISSION_TYPE_IDLE_DETECTION, @"know when you are active");
+  add(CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS, @"download multiple files");
+  add(CEF_PERMISSION_TYPE_WINDOW_MANAGEMENT,
+      @"manage windows across your displays");
+  add(CEF_PERMISSION_TYPE_KEYBOARD_LOCK, @"capture keyboard shortcuts");
+  add(CEF_PERMISSION_TYPE_POINTER_LOCK, @"lock your pointer");
+  add(CEF_PERMISSION_TYPE_FILE_SYSTEM_ACCESS,
+      @"access files and folders on your Mac");
+  add(CEF_PERMISSION_TYPE_LOCAL_NETWORK_ACCESS_DEPRECATED |
+          CEF_PERMISSION_TYPE_LOCAL_NETWORK,
+      @"connect to devices on your local network");
+  add(CEF_PERMISSION_TYPE_LOOPBACK_NETWORK,
+      @"connect to apps running on your Mac");
+  add(CEF_PERMISSION_TYPE_SENSORS, @"use your device sensors");
+  add(CEF_PERMISSION_TYPE_AR_SESSION, @"use augmented reality");
+  add(CEF_PERMISSION_TYPE_VR_SESSION, @"use virtual reality");
+  add(CEF_PERMISSION_TYPE_HAND_TRACKING, @"track your hand movements");
+  add(CEF_PERMISSION_TYPE_IDENTITY_PROVIDER, @"act as an identity provider");
+  add(CEF_PERMISSION_TYPE_PROTECTED_MEDIA_IDENTIFIER,
+      @"identify your device to play protected content");
+  add(CEF_PERMISSION_TYPE_REGISTER_PROTOCOL_HANDLER,
+      @"open links for a specific protocol");
+  add(CEF_PERMISSION_TYPE_WEB_APP_INSTALLATION, @"install a web app");
+  return [parts componentsJoinedByString:@" and "];
 }
 
 constexpr uint32_t kCertErrors =
@@ -936,7 +976,7 @@ bool IsExtensionsPage(const std::string& url) {
   return false;
 }
 
-bool IsReservedShortcut(NSEvent* event) {
+bool IsReservedShortcut(NSEvent* event, unichar& c) {
   NSEventModifierFlags flags =
       event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask &
       (NSEventModifierFlagCommand | NSEventModifierFlagControl |
@@ -945,12 +985,13 @@ bool IsReservedShortcut(NSEvent* event) {
   if (key.length != 1) {
     return false;
   }
-  unichar c = [key characterAtIndex:0];
+  c = [key characterAtIndex:0];
   if (c > 0x7F && c < 0xF700) {
     static const std::map<unsigned short, unichar> kAnsiKeys = {
-        {17, 't'}, {13, 'w'}, {37, 'l'}, {12, 'q'}, {18, '1'},
-        {19, '2'}, {20, '3'}, {21, '4'}, {23, '5'}, {22, '6'},
-        {26, '7'}, {28, '8'}, {25, '9'}};
+        {17, 't'}, {13, 'w'}, {37, 'l'}, {12, 'q'}, {18, '1'}, {19, '2'},
+        {20, '3'}, {21, '4'}, {23, '5'}, {22, '6'}, {26, '7'}, {28, '8'},
+        {25, '9'}, {29, '0'}, {15, 'r'}, {3, 'f'},  {5, 'g'},  {24, '='},
+        {27, '-'}, {33, '['}, {30, ']'}, {34, 'i'}, {38, 'j'}};
     auto it = kAnsiKeys.find(event.keyCode);
     if (it == kAnsiKeys.end()) {
       return false;
@@ -958,9 +999,15 @@ bool IsReservedShortcut(NSEvent* event) {
     c = it->second;
   }
   if (flags == NSEventModifierFlagCommand) {
-    return c == 't' || c == 'w' || c == 'l' || c == 'q' ||
-           (c >= '1' && c <= '9');
+    return c == 't' || c == 'w' || c == 'l' || c == 'q' || c == 'r' ||
+           c == 'f' || c == 'g' || c == '+' || c == '=' || c == '-' ||
+           c == '[' || c == ']' || (c >= '0' && c <= '9');
   }
+  if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
+    if (c == '=') c = '+';
+    return c == 'i' || c == 'j' || c == 'r' || c == 'g' || c == '+';
+  }
+  if (!flags && c == NSF12FunctionKey) return true;
   if (flags == NSEventModifierFlagControl ||
       flags == (NSEventModifierFlagControl | NSEventModifierFlagShift)) {
     return c == '\t' || (c >= '1' && c <= '9');
@@ -969,6 +1016,25 @@ bool IsReservedShortcut(NSEvent* event) {
     return c == NSUpArrowFunctionKey || c == NSDownArrowFunctionKey;
   }
   return false;
+}
+
+bool PerformReservedShortcut(NSEvent* event) {
+  unichar c;
+  if (!IsReservedShortcut(event, c)) return false;
+  if ([NSApp.mainMenu performKeyEquivalent:event]) return true;
+  NSString* key = [NSString stringWithCharacters:&c length:1];
+  if ([key isEqualToString:event.charactersIgnoringModifiers]) return false;
+  NSEvent* mapped = [NSEvent keyEventWithType:event.type
+                                     location:event.locationInWindow
+                                modifierFlags:event.modifierFlags
+                                    timestamp:event.timestamp
+                                 windowNumber:event.windowNumber
+                                      context:nil
+                                   characters:key
+                  charactersIgnoringModifiers:key
+                                    isARepeat:event.isARepeat
+                                      keyCode:event.keyCode];
+  return [NSApp.mainMenu performKeyEquivalent:mapped];
 }
 
 bool Omitted(const std::string& name) {
@@ -1122,6 +1188,10 @@ NSString* MediaAtPoint(CefRefPtr<CefBrowser> browser,
           params->GetXCoord() / zoom, params->GetYCoord() / zoom, type];
 }
 
+constexpr uint32_t kKeyModifiers =
+    EVENTFLAG_SHIFT_DOWN | EVENTFLAG_CONTROL_DOWN | EVENTFLAG_ALT_DOWN |
+    EVENTFLAG_COMMAND_DOWN | EVENTFLAG_ALTGR_DOWN;
+
 class BaseClient : public CefClient,
                    public CefDownloadHandler,
                    public CefPermissionHandler,
@@ -1152,10 +1222,14 @@ class BaseClient : public CefClient,
   void OnDownloadUpdated(CefRefPtr<CefBrowser> browser,
                          CefRefPtr<CefDownloadItem> download_item,
                          CefRefPtr<CefDownloadItemCallback> callback) override {
+    if (!browser) return;
     MBDownloadState state = DownloadState(download_item);
     std::string context = ContextKey(browser);
-    uint32_t& identifier = g_download_ids[{context, download_item->GetId()}];
+    bool ephemeral = IsEphemeralPath(context);
+    uint32_t& identifier =
+        g_download_ids[{browser->GetIdentifier(), download_item->GetId()}];
     if (!identifier) {
+      if (context.empty()) return;
       identifier = ++g_last_download;
     }
     if (g_finished_downloads.count(identifier)) {
@@ -1167,17 +1241,16 @@ class BaseClient : public CefClient,
       g_downloads.erase(identifier);
       g_finished_downloads.insert(identifier);
     }
-    if (state == MBDownloadStateDone) {
+    if (state == MBDownloadStateDone && !ephemeral) {
       [NSDistributedNotificationCenter.defaultCenter
           postNotificationName:@"com.apple.DownloadFileFinished"
                         object:ToNS(download_item->GetFullPath())];
     }
     if (g_download_handler) {
-      g_download_handler([[MBDownload alloc]
-          initWithItem:download_item
-            identifier:identifier
-                 state:state
-             ephemeral:browser && IsEphemeralPath(context)]);
+      g_download_handler([[MBDownload alloc] initWithItem:download_item
+                                               identifier:identifier
+                                                    state:state
+                                                ephemeral:ephemeral]);
     }
   }
 
@@ -1214,18 +1287,24 @@ class BaseClient : public CefClient,
         return true;
       }
     }
-    AskPermission(browser, requesting_origin,
-                  DescribeMedia(requested_permissions), ^(BOOL allowed) {
-                    if (allowed) {
-                      for (cef_content_setting_types_t setting : settings) {
-                        context->SetContentSetting(
-                            origin, top, setting,
-                            CEF_CONTENT_SETTING_VALUE_ALLOW);
-                      }
-                    }
-                    callback->Continue(allowed ? requested_permissions
-                                               : CEF_MEDIA_PERMISSION_NONE);
-                  });
+    MBPermissionPrompt* prompt = PermissionPrompt(
+        requesting_origin, DescribeMedia(requested_permissions),
+        ^(NSModalResponse response) {
+          bool allowed = response == NSAlertFirstButtonReturn;
+          if (!allowed && response != NSAlertSecondButtonReturn) {
+            callback->Cancel();
+            return;
+          }
+          for (auto setting : settings) {
+            context->SetContentSetting(origin, top, setting,
+                                       allowed
+                                           ? CEF_CONTENT_SETTING_VALUE_ALLOW
+                                           : CEF_CONTENT_SETTING_VALUE_BLOCK);
+          }
+          callback->Continue(allowed ? requested_permissions
+                                     : CEF_MEDIA_PERMISSION_NONE);
+        });
+    AskPermission(browser, prompt);
     return true;
   }
 
@@ -1235,12 +1314,33 @@ class BaseClient : public CefClient,
       const CefString& requesting_origin,
       uint32_t requested_permissions,
       CefRefPtr<CefPermissionPromptCallback> callback) override {
-    AskPermission(browser, requesting_origin,
-                  DescribePrompt(requested_permissions), ^(BOOL allowed) {
-                    callback->Continue(allowed ? CEF_PERMISSION_RESULT_ACCEPT
-                                               : CEF_PERMISSION_RESULT_DENY);
-                  });
+    NSString* action = DescribePrompt(requested_permissions);
+    if (!action.length) return false;
+    CefRefPtr<BaseClient> self(this);
+    MBPermissionPrompt* prompt = PermissionPrompt(
+        requesting_origin, action, ^(NSModalResponse response) {
+          self->prompts_.erase(prompt_id);
+          auto result = CEF_PERMISSION_RESULT_IGNORE;
+          if (response == NSAlertFirstButtonReturn)
+            result = CEF_PERMISSION_RESULT_ACCEPT;
+          if (response == NSAlertSecondButtonReturn)
+            result = CEF_PERMISSION_RESULT_DENY;
+          callback->Continue(result);
+        });
+    prompts_[prompt_id] = prompt;
+    AskPermission(browser, prompt);
     return true;
+  }
+
+  void OnDismissPermissionPrompt(
+      CefRefPtr<CefBrowser> browser,
+      uint64_t prompt_id,
+      cef_permission_request_result_t result) override {
+    auto it = prompts_.find(prompt_id);
+    if (it == prompts_.end()) return;
+    MBPermissionPrompt* prompt = it->second;
+    prompts_.erase(it);
+    [prompt dismiss];
   }
 
   bool OnPreKeyEvent(CefRefPtr<CefBrowser> browser,
@@ -1254,9 +1354,38 @@ class BaseClient : public CefClient,
     if (ns_event.type != NSEventTypeKeyDown) {
       return false;
     }
-    return IsReservedShortcut(ns_event) &&
-           [NSApp.mainMenu performKeyEquivalent:ns_event];
+    if (!event.focus_on_editable_field &&
+        (event.modifiers & kKeyModifiers) == EVENTFLAG_COMMAND_DOWN) {
+      if (event.windows_key_code == 37 && browser->CanGoBack()) {
+        browser->GoBack();
+        return true;
+      }
+      if (event.windows_key_code == 39 && browser->CanGoForward()) {
+        browser->GoForward();
+        return true;
+      }
+    }
+    return PerformReservedShortcut(ns_event);
   }
+
+  bool OnKeyEvent(CefRefPtr<CefBrowser> browser,
+                  const CefKeyEvent& event,
+                  CefEventHandle os_event) override {
+    if (event.type != KEYEVENT_RAWKEYDOWN || event.windows_key_code != 27 ||
+        event.focus_on_editable_field || (event.modifiers & kKeyModifiers)) {
+      return false;
+    }
+    if (browser->GetHost()->IsFullscreen()) {
+      browser->GetHost()->ExitFullscreen(true);
+      return true;
+    }
+    if (!browser->IsLoading()) return false;
+    browser->StopLoad();
+    return true;
+  }
+
+ private:
+  std::map<uint64_t, MBPermissionPrompt*> prompts_;
 };
 
 class PopupMedia : public CefDevToolsMessageObserver {
@@ -1833,6 +1962,32 @@ void CopyString(const CefString& text) {
   [NSPasteboard.generalPasteboard clearContents];
   [NSPasteboard.generalPasteboard setString:ToNS(text)
                                     forType:NSPasteboardTypeString];
+}
+
+NSString* CleanLink(const CefString& link) {
+  NSURLComponents* url = [NSURLComponents componentsWithString:ToNS(link)];
+  NSString* scheme = url.scheme.lowercaseString;
+  if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"])
+    return nil;
+  NSArray* query = [url.percentEncodedQuery componentsSeparatedByString:@"&"];
+  if (!query.count) return nil;
+  static NSSet* trackers = [NSSet setWithArray:@[
+    @"fbclid", @"gclid", @"gbraid", @"wbraid", @"dclid", @"mc_cid", @"mc_eid",
+    @"igshid", @"si", @"yclid", @"_hsenc", @"_hsmi", @"ref_src", @"ref_url",
+    @"spm"
+  ]];
+  NSMutableArray* kept = [NSMutableArray array];
+  for (NSString* pair in query) {
+    NSString* name =
+        [pair componentsSeparatedByString:@"="]
+            .firstObject.stringByRemovingPercentEncoding.lowercaseString;
+    if (![name hasPrefix:@"utm_"] && ![trackers containsObject:name])
+      [kept addObject:pair];
+  }
+  if (kept.count == query.count) return nil;
+  url.percentEncodedQuery =
+      kept.count ? [kept componentsJoinedByString:@"&"] : nil;
+  return url.string;
 }
 
 class WebClient : public BaseClient,
@@ -2502,13 +2657,14 @@ class WebClient : public BaseClient,
     if (!main) {
       return true;
     }
-    AskPermission(browser, main->GetURL(),
-                  [NSString stringWithFormat:@"open %@", name],
-                  ^(BOOL allowed) {
-                    if (allowed) {
-                      [NSWorkspace.sharedWorkspace openURL:target];
-                    }
-                  });
+    MBPermissionPrompt* prompt = PermissionPrompt(
+        main->GetURL(), [NSString stringWithFormat:@"open %@", name],
+        ^(NSModalResponse response) {
+          if (response == NSAlertFirstButtonReturn) {
+            [NSWorkspace.sharedWorkspace openURL:target];
+          }
+        });
+    AskPermission(browser, prompt);
     return true;
   }
 
@@ -3280,9 +3436,12 @@ class WebClient : public BaseClient,
     if (link) {
       add(kOpenLinkInNewTab, "Open Link in New Tab");
       add(kOpenLinkInNewWindow, "Open Link in New Window");
+      add(kOpenLinkInPrivateWindow, "Open Link in Private Window");
       group();
       add(kSaveLink, "Save Link As…");
       add(kCopyLink, "Copy Link Address");
+      if (CleanLink(params->GetLinkUrl()))
+        add(kCopyCleanLink, "Copy Clean Link");
     }
     if (image) {
       group();
@@ -3304,6 +3463,21 @@ class WebClient : public BaseClient,
     int forward = model->GetIndexOf(MENU_ID_FORWARD);
     if (forward >= 0) {
       model->InsertItemAt(forward + 1, kReload, "Reload");
+    }
+    if (!link && !image && !media && !selection && !editable) {
+      model->AddItem(kSavePage, "Save Page As…");
+      if (model->GetIndexOf(MENU_ID_VIEW_SOURCE) < 0) {
+        model->AddItem(MENU_ID_VIEW_SOURCE, "View Page Source");
+      } else {
+        model->SetLabel(MENU_ID_VIEW_SOURCE, "View Page Source");
+      }
+    }
+    if ((flags & CM_TYPEFLAG_FRAME) && !params->GetFrameUrl().empty() &&
+        params->GetFrameUrl() != params->GetPageUrl()) {
+      if (model->GetCount()) model->AddSeparator();
+      model->AddItem(kReloadFrame, "Reload Frame");
+      model->AddItem(kOpenFrame, "Open Frame in New Tab");
+      model->AddItem(kViewFrameSource, "View Frame Source");
     }
     if (editable) {
       model->AddSeparator();
@@ -3476,14 +3650,32 @@ class WebClient : public BaseClient,
       case kOpenLinkInNewWindow:
         Open(browser, ToNS(params->GetLinkUrl()), CEF_WOD_NEW_WINDOW);
         return true;
+      case kOpenLinkInPrivateWindow:
+        Open(browser, ToNS(params->GetLinkUrl()), CEF_WOD_OFF_THE_RECORD);
+        return true;
+      case kReloadFrame:
+        if (frame && frame->IsValid()) {
+          frame->ExecuteJavaScript("location.reload()", params->GetFrameUrl(),
+                                   0);
+        }
+        return true;
+      case kOpenFrame:
+        Open(browser, ToNS(params->GetFrameUrl()), CEF_WOD_NEW_BACKGROUND_TAB);
+        return true;
       case kOpenImage:
       case kOpenMedia:
         Open(browser, ToNS(params->GetSourceUrl()), CEF_WOD_NEW_BACKGROUND_TAB);
         return true;
       case kSaveLink: SaveAs(browser, params->GetLinkUrl()); return true;
+      case kSavePage: SaveAs(browser, params->GetPageUrl()); return true;
       case kSaveImage:
       case kSaveMedia: SaveAs(browser, params->GetSourceUrl()); return true;
       case kCopyLink: CopyString(params->GetLinkUrl()); return true;
+      case kCopyCleanLink: {
+        NSString* clean = CleanLink(params->GetLinkUrl());
+        CopyString(clean ? CefString(clean.UTF8String) : params->GetLinkUrl());
+        return true;
+      }
       case kCopyImageAddress:
       case kCopyMediaAddress: CopyString(params->GetSourceUrl()); return true;
       case kCopyImage:
@@ -3516,10 +3708,13 @@ class WebClient : public BaseClient,
       }
       case kReload: browser->Reload(); return true;
       case kEmoji: [NSApp orderFrontCharacterPalette:nil]; return true;
+      case kViewFrameSource:
       case MENU_ID_VIEW_SOURCE:
         Open(browser,
              [@"view-source:"
-                 stringByAppendingString:ToNS(params->GetPageUrl())],
+                 stringByAppendingString:ToNS(command_id == kViewFrameSource
+                                                  ? params->GetFrameUrl()
+                                                  : params->GetPageUrl())],
              CEF_WOD_NEW_FOREGROUND_TAB);
         return true;
       case kInspect:
@@ -3605,13 +3800,13 @@ class WebClient : public BaseClient,
 
 @implementation MBPermissionPrompt {
   NSString* _message;
-  void (^_done)(BOOL);
+  void (^_done)(NSModalResponse);
   NSAlert* _alert;
   NSWindow* _window;
 }
 
 - (instancetype)initWithMessage:(NSString*)message
-                           done:(void (^)(BOOL allowed))done {
+                           done:(void (^)(NSModalResponse response))done {
   if ((self = [super init])) {
     _message = [message copy];
     _done = [done copy];
@@ -3633,27 +3828,36 @@ class WebClient : public BaseClient,
   [_alert addButtonWithTitle:@"Block"];
   _window = view.window ?: NSApp.keyWindow;
   if (!_window) {
-    [self answer:[_alert runModal] == NSAlertFirstButtonReturn];
+    [self answer:[_alert runModal]];
     return;
   }
   [_alert beginSheetModalForWindow:_window
                  completionHandler:^(NSModalResponse response) {
-                   [self answer:response == NSAlertFirstButtonReturn];
+                   [self answer:response];
                  }];
 }
 
-- (void)answer:(BOOL)allowed {
+- (void)dismiss {
+  _done = nil;
+  [self answer:NSModalResponseAbort];
+}
+
+- (void)answer:(NSModalResponse)response {
   if (_answered) {
     return;
   }
   _answered = YES;
-  if (_alert && _window.attachedSheet == _alert.window) {
-    [_window endSheet:_alert.window returnCode:NSAlertSecondButtonReturn];
+  if (_alert && [_window.sheets containsObject:_alert.window]) {
+    [_window endSheet:_alert.window returnCode:response];
+  } else if (_alert && NSApp.modalWindow == _alert.window) {
+    [NSApp abortModal];
   }
-  void (^done)(BOOL) = _done;
+  _alert = nil;
+  _window = nil;
+  void (^done)(NSModalResponse) = _done;
   _done = nil;
   if (done) {
-    done(allowed);
+    done(response);
   }
 }
 
@@ -3691,8 +3895,7 @@ class WebClient : public BaseClient,
     if (DebugEvents()) {
       NSLog(@"Cmd+Q over a sheet: closing it, then quitting");
     }
-    [sheet_parent endSheet:NSApp.keyWindow
-                returnCode:NSAlertSecondButtonReturn];
+    [sheet_parent endSheet:NSApp.keyWindow returnCode:NSModalResponseAbort];
     dispatch_async(dispatch_get_main_queue(), ^{
       [NSApp terminate:nil];
     });
@@ -4205,8 +4408,7 @@ class CookieKeys : public CefCookieVisitor {
   g_quitting = true;
   for (NSWindow* window in NSApp.windows) {
     if (window.attachedSheet) {
-      [window endSheet:window.attachedSheet
-            returnCode:NSAlertSecondButtonReturn];
+      [window endSheet:window.attachedSheet returnCode:NSModalResponseAbort];
     }
   }
   if (DebugEvents()) {
@@ -4332,7 +4534,7 @@ class CookieKeys : public CefCookieVisitor {
 
 - (void)engineAddPrompt:(MBPermissionPrompt*)prompt {
   if (_closing) {
-    [prompt answer:NO];
+    [prompt answer:NSModalResponseAbort];
     return;
   }
   if (!_prompts) {
@@ -4970,7 +5172,7 @@ class CookieKeys : public CefCookieVisitor {
           _browser != nullptr);
   }
   for (MBPermissionPrompt* prompt in _prompts) {
-    [prompt answer:NO];
+    [prompt answer:NSModalResponseAbort];
   }
   _prompts = nil;
   if (_frozen) {

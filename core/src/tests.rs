@@ -694,27 +694,27 @@ fn downloads_are_listed_newest_first_and_interrupted_ones_fail_after_a_restart()
     let second = core.start_download("https://b.example.com/b.pdf".into(), String::new(), false);
     core.update_download(first, String::new(), 50, 0, DownloadState::Done);
     core.update_download(second, "/tmp/b.pdf".into(), 10, 100, DownloadState::Running);
-    let listed = core.downloads();
+    let listed = core.downloads(false);
     assert_eq!(listed.iter().map(|d| d.id).collect::<Vec<_>>(), vec![second, first]);
     assert_eq!((listed[1].received, listed[1].total, listed[1].path.as_str()), (50, 50, "/tmp/a.zip"));
     assert_eq!(listed[0].path, "/tmp/b.pdf");
     core.update_download(first, String::new(), 0, 0, DownloadState::Failed);
-    assert_eq!(core.downloads()[1].state, DownloadState::Done);
+    assert_eq!(core.downloads(false)[1].state, DownloadState::Done);
     assert!(core.persist());
 
     let reopened = BrowserCore::new(dir.clone());
-    let listed = reopened.downloads();
+    let listed = reopened.downloads(false);
     assert_eq!(listed[0].state, DownloadState::Failed);
     assert_eq!(listed[1].state, DownloadState::Done);
     let third = reopened.start_download("https://c.example.com/c".into(), String::new(), false);
     assert!(third > second);
-    reopened.clear_downloads();
-    assert_eq!(reopened.downloads().iter().map(|d| d.id).collect::<Vec<_>>(), vec![third]);
+    reopened.clear_downloads(false);
+    assert_eq!(reopened.downloads(false).iter().map(|d| d.id).collect::<Vec<_>>(), vec![third]);
     reopened.remove_download(third);
-    assert_eq!(reopened.downloads().len(), 1);
+    assert_eq!(reopened.downloads(false).len(), 1);
     reopened.update_download(third, String::new(), 0, 0, DownloadState::Canceled);
     reopened.remove_download(third);
-    assert!(reopened.downloads().is_empty());
+    assert!(reopened.downloads(false).is_empty());
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -730,6 +730,8 @@ fn old_finished_downloads_make_room_but_running_ones_stay() {
     assert_eq!(list.items().len(), 100);
     assert!(list.items().iter().any(|d| d.id == running));
     assert_eq!(list.items()[0].started_ms, 150);
+    list.start("https://private.example/file", "", true, 151);
+    assert_eq!(list.items().len(), 101);
 
     let mut busy = Downloads::default();
     let ids: Vec<u64> = (0..105).map(|n| busy.start("https://a.example.com/many", "", false, n)).collect();
@@ -1171,12 +1173,24 @@ fn private_windows_offer_no_password_saving_and_private_downloads_are_forgotten(
     let kept = core.start_download("https://a.example/a.zip".into(), "/tmp/a.zip".into(), false);
     let secret = core.start_download("https://secret.example/s.zip".into(), "/tmp/s.zip".into(), true);
     core.update_download(secret, String::new(), 5, 5, DownloadState::Done);
-    assert_eq!(core.downloads().len(), 2);
+    assert_eq!(core.downloads(false).len(), 1);
+    assert_eq!(core.downloads(true)[0].id, secret);
+    core.clear_downloads(false);
+    assert_eq!(core.downloads(true).len(), 1);
+    core.update_download(kept, String::new(), 5, 5, DownloadState::Done);
+    core.clear_downloads(true);
+    assert!(core.downloads(true).is_empty());
+    assert_eq!(core.downloads(false)[0].id, kept);
+    let active = core.start_download("https://secret.example/active".into(), String::new(), true);
+    let second = core.open_private_space();
+    core.close_private_space(second);
+    assert_eq!(core.downloads(true)[0].id, active);
     assert!(core.persist());
     let saved = fs::read_to_string(Path::new(&dir).join(DOWNLOADS_FILE)).unwrap();
     assert!(!saved.contains("secret.example"));
     core.close_private_space(private);
-    assert_eq!(core.downloads().iter().map(|d| d.id).collect::<Vec<_>>(), vec![kept]);
+    assert!(core.downloads(true).is_empty());
+    assert_eq!(core.downloads(false).iter().map(|d| d.id).collect::<Vec<_>>(), vec![kept]);
     let _ = fs::remove_dir_all(dir);
 }
 

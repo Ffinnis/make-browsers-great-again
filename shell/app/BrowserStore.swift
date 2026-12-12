@@ -895,15 +895,31 @@ final class BrowserStore: NSObject {
         }
     }
 
-    func drop(_ id: UInt64, on target: DropTarget, index: Int) {
-        move(id, to: target, index: index)
-    }
-
-    func dropURL(_ url: String, on target: DropTarget, index: Int) {
-        guard let space = spaceID(of: target),
-              let id = core.openTab(spaceId: space, url: url, activate: false)
-        else { return }
-        move(id, to: target, index: index)
+    func drop(_ board: NSPasteboard, on target: DropTarget, index: Int) -> Bool {
+        if let id = board.string(forType: .sidebarItem).flatMap(UInt64.init) {
+            if core.tab(id: id) == nil {
+                guard case .pinned = target else { return false }
+            }
+            move(id, to: target, index: index)
+            return true
+        }
+        guard let urls = board.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty else { return false }
+        let space: UInt64
+        var position = index
+        switch target {
+        case .pinned(let id, _): space = id
+        case .favorites: space = activeSpace.id
+        case .today(let id):
+            space = id
+            position += 1
+        }
+        for url in urls {
+            guard let id = core.openTab(spaceId: space, url: url.absoluteString, activate: false) else { continue }
+            destroyViews(core.moveItem(id: id, target: target, index: UInt32(clamping: position)))
+            position += 1
+        }
+        refresh()
+        return true
     }
 
     private var pageFrameOnScreen: NSRect? {
@@ -949,13 +965,6 @@ final class BrowserStore: NSObject {
             window?.makeKeyAndOrderFront(nil)
         } else {
             refresh()
-        }
-    }
-
-    private func spaceID(of target: DropTarget) -> UInt64? {
-        switch target {
-        case .pinned(let spaceId, _), .today(let spaceId): spaceId
-        case .favorites: activeSpace.id
         }
     }
 

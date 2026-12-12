@@ -188,6 +188,12 @@ extension NSMenu {
                in: "File", after: "Save Page As…")
         insert("Downloads", #selector(HistoryMenu.showDownloads(_:)), "l", [.command, .option], target: history,
                in: "Window", after: nil)
+        insert("Downloads", #selector(HistoryMenu.showDownloads(_:)), "j", [.command, .shift], target: history,
+               in: "Window", after: "Downloads", hidden: true)
+        insert("Developer Tools", #selector(AppDelegate.developerTools(_:)), "i", [.command, .shift],
+               target: NSApp.delegate as AnyObject?, in: "View", after: "Developer Tools", hidden: true)
+        insert("Developer Tools", #selector(AppDelegate.developerTools(_:)), String(UnicodeScalar(NSF12FunctionKey)!), [],
+               target: NSApp.delegate as AnyObject?, in: "View", after: "Developer Tools", hidden: true)
         if let menu = items.first(where: { $0.title == "History" })?.submenu { history.install(in: menu) }
         insert("Paste and Match Style", Selector(("pasteAndMatchStyle:")), "v", [.command, .option, .shift],
                target: nil, in: "Edit", after: "Paste")

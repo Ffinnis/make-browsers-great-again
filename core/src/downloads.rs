@@ -62,13 +62,13 @@ impl Downloads {
                 ephemeral,
             },
         );
-        self.trim();
+        self.trim(ephemeral);
         id
     }
 
-    fn trim(&mut self) {
-        while self.items.len() > MAX_ENTRIES {
-            let Some(oldest) = self.items.iter().rposition(|d| !d.state.is_active()) else {
+    fn trim(&mut self, ephemeral: bool) {
+        while self.items.iter().filter(|d| d.ephemeral == ephemeral).count() > MAX_ENTRIES {
+            let Some(oldest) = self.items.iter().rposition(|d| d.ephemeral == ephemeral && !d.state.is_active()) else {
                 break;
             };
             self.items.remove(oldest);
@@ -90,7 +90,8 @@ impl Downloads {
         d.total = if state == DownloadState::Done && total == 0 { received } else { total };
         d.state = state;
         if !state.is_active() {
-            self.trim();
+            let ephemeral = d.ephemeral;
+            self.trim(ephemeral);
         }
         lasting
     }
@@ -101,9 +102,9 @@ impl Downloads {
         self.items.len() != before
     }
 
-    pub fn clear(&mut self) -> bool {
+    pub fn clear(&mut self, ephemeral: bool) -> bool {
         let before = self.items.len();
-        self.items.retain(|d| d.state.is_active());
+        self.items.retain(|d| d.ephemeral != ephemeral || d.state.is_active());
         self.items.len() != before
     }
 

@@ -45,6 +45,7 @@ extension BrowserStore {
         let profile = core.snapshot().spaces.first { $0.id == privateSpace }?.profileId
         let path = profile.map { core.profileDir(profileId: $0) }
         _ = core.closePrivateSpace(id: privateSpace)
+        downloads.refresh()
         if let path { MBEngine.forgetProfilePath(path) }
     }
 }
