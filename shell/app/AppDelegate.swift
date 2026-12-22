@@ -12,9 +12,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var settings: SettingsWindowController?
     private var agentServer: AgentServer?
     private var developMenu: NSMenuItem?
+    let launchQueue: LaunchQueue
 
-    init(core: BrowserCore) {
+    init(core: BrowserCore, initialURLs: [String] = []) {
         self.core = core
+        launchQueue = LaunchQueue(pending: initialURLs)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -40,7 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         AdBlocking.updateLists(core: core, loaded: AdBlocking.loadCached(core: core))
         let window = makeWindow(for: primary)
         primary.becomeFront()
-        store.refresh()
+        finishLaunchQueue()
         store.updateCleanupOffer()
         store.warmOtherSpaces()
         store.wakeAlwaysAwakeTabs()
@@ -162,13 +164,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return true
     }
 
-    func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls { store.openFromSystem(url.absoluteString) }
-        show(store.window)
-    }
-
-    private func show(_ window: NSWindow?) {
+    func show(_ window: NSWindow?, activate: Bool = false) {
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
+        if activate { NSApp.activate() }
         BrowserStore.windowsChanged()
     }
 

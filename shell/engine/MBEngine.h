@@ -188,6 +188,12 @@ typedef NS_ENUM(NSInteger, MBChromeCommand) {
   MBChromeCommandFocusLocation = 39001,
 };
 
+typedef NS_ENUM(NSInteger, MBEngineStartResult) {
+  MBEngineStartResultStarted,
+  MBEngineStartResultHandedOff,
+  MBEngineStartResultFailed,
+};
+
 @interface MBEngine : NSObject
 
 + (BOOL)claimDevToolsPipe;
@@ -195,11 +201,12 @@ typedef NS_ENUM(NSInteger, MBChromeCommand) {
 + (void)setBrowserDevToolsHandler:(void (^)(NSString* message))handler;
 + (void)sendBrowserDevToolsMessage:(NSString*)json;
 
-+ (BOOL)startWithArgc:(int)argc
-                   argv:(char* _Nullable* _Nonnull)argv
-          rootCachePath:(NSString*)rootCachePath
-    strictSiteIsolation:(BOOL)strictSiteIsolation
-        isolatedOrigins:(NSArray<NSString*>*)isolatedOrigins;
++ (MBEngineStartResult)startWithArguments:(NSArray<NSString*>*)arguments
+                            rootCachePath:(NSString*)rootCachePath
+                      strictSiteIsolation:(BOOL)strictSiteIsolation
+                          isolatedOrigins:(NSArray<NSString*>*)isolatedOrigins;
+
++ (void)setRelaunchHandler:(void (^)(NSArray<NSString*>* urls))handler;
 
 + (void)runMessageLoop;
 

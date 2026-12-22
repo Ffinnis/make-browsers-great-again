@@ -90,6 +90,7 @@ int g_pipe_write = -1;
 int g_pipe_read = -1;
 bool g_extension_helper = false;
 void (^g_pipe_handler)(NSString* message) = nil;
+void (^g_relaunch_handler)(NSArray<NSString*>* urls) = nil;
 int g_browser_count = 0;
 bool g_quitting = false;
 bool g_asking_to_quit = false;
@@ -1112,8 +1113,64 @@ void AppendSwitchesFromEnvironment(CefRefPtr<CefCommandLine> command_line) {
   }
 }
 
-class BrowserApp : public CefApp {
+NSString* ResolveLaunchArgument(const std::string& arg,
+                                const std::string& cwd) {
+  if (arg.empty() || arg[0] == '-') {
+    return nil;
+  }
+  size_t scheme = arg.find("://");
+  size_t slash = arg.find('/');
+  if ((scheme != std::string::npos &&
+       (slash == std::string::npos || scheme < slash)) ||
+      arg.rfind("about:", 0) == 0 || arg.rfind("data:", 0) == 0 ||
+      arg.rfind("view-source:", 0) == 0) {
+    return ToNS(arg);
+  }
+  NSString* raw = ToNS(arg);
+  NSString* expanded = raw.stringByExpandingTildeInPath;
+  NSString* path = expanded;
+  if (![path hasPrefix:@"/"]) {
+    NSString* base = cwd.empty()
+                         ? NSFileManager.defaultManager.currentDirectoryPath
+                         : ToNS(cwd);
+    path = [base stringByAppendingPathComponent:expanded];
+  }
+  if ([raw hasPrefix:@"/"] || [raw hasPrefix:@"./"] || [raw hasPrefix:@"../"] ||
+      [raw hasPrefix:@"~/"] ||
+      [NSFileManager.defaultManager fileExistsAtPath:path]) {
+    return [NSURL fileURLWithPath:path].URLByStandardizingPath.absoluteString;
+  }
+  return nil;
+}
+
+class BrowserApp : public CefApp, public CefBrowserProcessHandler {
  public:
+  CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
+    return this;
+  }
+
+  bool OnAlreadyRunningAppRelaunch(
+      CefRefPtr<CefCommandLine> command_line,
+      const CefString& current_directory) override {
+    CefCommandLine::ArgumentList args;
+    if (command_line) {
+      command_line->GetArguments(args);
+    }
+    std::string cwd = current_directory.ToString();
+    NSMutableArray<NSString*>* urls = [NSMutableArray array];
+    for (const CefString& item : args) {
+      if (NSString* url = ResolveLaunchArgument(item.ToString(), cwd)) {
+        [urls addObject:url];
+      }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (g_relaunch_handler) {
+        g_relaunch_handler(urls);
+      }
+    });
+    return true;
+  }
+
   void OnBeforeCommandLineProcessing(
       const CefString& process_type,
       CefRefPtr<CefCommandLine> command_line) override {
@@ -4396,21 +4453,31 @@ class CookieKeys : public CefCookieVisitor {
   }
 }
 
-+ (BOOL)startWithArgc:(int)argc
-                   argv:(char**)argv
-          rootCachePath:(NSString*)rootCachePath
-    strictSiteIsolation:(BOOL)strictSiteIsolation
-        isolatedOrigins:(NSArray<NSString*>*)isolatedOrigins {
++ (MBEngineStartResult)startWithArguments:(NSArray<NSString*>*)arguments
+                            rootCachePath:(NSString*)rootCachePath
+                      strictSiteIsolation:(BOOL)strictSiteIsolation
+                          isolatedOrigins:(NSArray<NSString*>*)isolatedOrigins {
   g_strict_site_isolation = strictSiteIsolation;
   g_isolated_origins =
       [isolatedOrigins componentsJoinedByString:@","].UTF8String;
   g_library_loader = new CefScopedLibraryLoader();
   if (!g_library_loader->LoadInMain()) {
-    return NO;
+    return MBEngineStartResultFailed;
   }
   g_views = [NSMutableSet set];
 
-  CefMainArgs main_args(argc, argv);
+  std::vector<std::string> storage;
+  storage.reserve(arguments.count);
+  for (NSString* arg in arguments) {
+    storage.emplace_back(arg.UTF8String);
+  }
+  std::vector<char*> argv;
+  argv.reserve(storage.size());
+  for (std::string& arg : storage) {
+    argv.push_back(arg.data());
+  }
+  CefMainArgs main_args(static_cast<int>(argv.size()),
+                        argv.empty() ? nullptr : argv.data());
   CefSettings settings;
 #if !defined(CEF_USE_SANDBOX)
   settings.no_sandbox = true;
@@ -4423,7 +4490,17 @@ class CookieKeys : public CefCookieVisitor {
   settings.background_color = 0xFFFFFFFF;
 
   CefRefPtr<BrowserApp> app(new BrowserApp);
-  return CefInitialize(main_args, settings, app.get(), nullptr);
+  if (CefInitialize(main_args, settings, app.get(), nullptr)) {
+    return MBEngineStartResultStarted;
+  }
+  if (CefGetExitCode() == CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED) {
+    return MBEngineStartResultHandedOff;
+  }
+  return MBEngineStartResultFailed;
+}
+
++ (void)setRelaunchHandler:(void (^)(NSArray<NSString*>* urls))handler {
+  g_relaunch_handler = [handler copy];
 }
 
 + (void)runMessageLoop {
