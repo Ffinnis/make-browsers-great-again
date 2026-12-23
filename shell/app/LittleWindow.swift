@@ -148,6 +148,7 @@ private final class LittleWindowView: FlippedView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer.cornerRadius = 0
+            layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
             layer.masksToBounds = false
             CATransaction.commit()
         }

@@ -458,7 +458,7 @@ extension WebContainerView {
     }
 
     func syncSplitCurrent(focused: MBWebView?, keeping: Set<MBWebView>) {
-        if let previous = current, !keeping.contains(previous) { previous.isHidden = true }
+        if let previous = current, previous.superview === self, !keeping.contains(previous) { previous.isHidden = true }
         current = focused?.superview === self ? focused : nil
     }
 

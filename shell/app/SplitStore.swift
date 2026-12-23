@@ -87,7 +87,7 @@ final class SplitController {
     private static func isInsideButton(_ view: NSView, stoppingAt container: NSView) -> Bool {
         var current: NSView? = view
         while let node = current, node !== container {
-            if node is NSButton { return true }
+            if node is SymbolButton || node is NSButton { return true }
             current = node.superview
         }
         return false
