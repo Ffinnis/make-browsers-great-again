@@ -735,12 +735,12 @@ impl State {
 
     pub fn step_away(&mut self, id: Id, now: u64) -> Option<Id> {
         let container = self.locate(id)?;
-        let space = self.space(self.active_space)?;
-        if space.active_tab != Some(id) {
+        let active = self.space(self.active_space).is_some_and(|s| s.active_tab == Some(id));
+        let next = if active { self.next_after_close(id, container, now) } else { None };
+        self.unsplit_all_for_tab(id);
+        if !active {
             return None;
         }
-        let next = self.next_after_close(id, container, now);
-        self.unsplit_all_for_tab(id);
         self.space_mut(self.active_space)?.active_tab = next;
         if let Some(t) = next.and_then(|n| self.tabs.get_mut(&n)) {
             t.last_active_ms = now;

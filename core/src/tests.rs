@@ -1327,6 +1327,12 @@ fn splits_hold_up_to_three_panes_and_stay_awake_together() {
     assert!(state.unsplit_tab(sp, second));
     assert!(state.split_for_tab(sp, first).is_none());
     assert_eq!(state.visible_tabs(), vec![first]);
+
+    state.split_tabs(sp, first, second, None, 25).unwrap();
+    assert_eq!(state.visible_tab(), Some(second));
+    assert_eq!(state.step_away(first, 26), None);
+    assert!(state.split_for_tab(sp, second).is_none());
+    assert_eq!(state.visible_tabs(), vec![second]);
 }
 
 #[test]

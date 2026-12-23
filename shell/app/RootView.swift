@@ -173,12 +173,10 @@ final class RootView: NSView {
         emptyHint.frame = card.bounds
         elsewhereHint.frame = card.bounds
         dropPreview.frame = card.bounds
-        let page = store.webContainer.pageArea
-        progress.layout(in: page)
-        agentGlow.frame = store.webContainer.isSplit && page.width > 0 ? page : card.bounds
+        progress.layout(in: store.webContainer.pageArea)
+        agentGlow.frame = store.webContainer.focusedCardRect(in: card.bounds)
         agentGlow.cornerRadius = card.isCard ? card.cornerRadius : 0
-        devToolbar.frame = NSRect(x: page.width > 0 ? page.minX : 0, y: card.bounds.height - DevToolbarView.height,
-                                  width: page.width > 0 ? page.width : card.bounds.width, height: DevToolbarView.height)
+        devToolbar.frame = store.webContainer.devToolbarRect(in: card.bounds)
         layoutInspector()
         let shown = sidebarShown, peeking = peekSpring.value
         if shownLayout == .full || shown > 0.001 {
@@ -349,7 +347,8 @@ final class RootView: NSView {
 
     private func updateCommandBar() {
         if let mode = store.commandBar {
-            guard commandBar == nil else { return }
+            if commandBar?.mode == mode { return }
+            commandBar?.removeFromSuperview()
             let bar = CommandBarView(store: store, mode: mode)
             bar.frame = bounds
             addSubview(bar, positioned: .above, relativeTo: nil)

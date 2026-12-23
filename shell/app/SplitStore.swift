@@ -55,19 +55,42 @@ final class SplitController {
         keepAwakePanes([])
     }
 
+    func keepsAwake(_ id: UInt64) -> Bool {
+        keptAwakePanes.contains(id)
+    }
+
     func keepAwakePanes(_ next: Set<UInt64>) {
         guard next != keptAwakePanes else { return }
-        for id in keptAwakePanes.subtracting(next) { store.core.setShownElsewhere(id: id, shown: false) }
-        for id in next.subtracting(keptAwakePanes) { store.core.setShownElsewhere(id: id, shown: true) }
+        let removed = keptAwakePanes.subtracting(next)
+        let added = next.subtracting(keptAwakePanes)
         keptAwakePanes = next
+        for id in removed {
+            let heldElsewhere = BrowserStore.open.allObjects.contains {
+                $0.isInLittleWindow(id) || ($0 !== store && $0.splits.keepsAwake(id))
+            }
+            if !heldElsewhere { store.core.setShownElsewhere(id: id, shown: false) }
+        }
+        for id in added { store.core.setShownElsewhere(id: id, shown: true) }
     }
 
     private func handleMouseDown(_ event: NSEvent) {
         guard let window = store.window, event.window === window,
-              store.commandBar == nil, store.visiblePaneIDs.count > 1 else { return }
+              store.commandBar == nil, store.visiblePaneIDs.count > 1,
+              let hit = window.contentView?.hitTest(event.locationInWindow),
+              hit.isDescendant(of: store.webContainer),
+              !Self.isInsideButton(hit, stoppingAt: store.webContainer) else { return }
         let point = store.webContainer.convert(event.locationInWindow, from: nil)
         guard let tabID = store.webContainer.splitPaneID(at: point), tabID != store.visibleTabID else { return }
         store.focusPane(tabID)
+    }
+
+    private static func isInsideButton(_ view: NSView, stoppingAt container: NSView) -> Bool {
+        var current: NSView? = view
+        while let node = current, node !== container {
+            if node is NSButton { return true }
+            current = node.superview
+        }
+        return false
     }
 }
 
@@ -84,7 +107,7 @@ extension BrowserStore {
     }
 
     var visiblePaneIDs: [UInt64] {
-        if contentFullscreen, let full = splits.fullscreenTabID { return [full] }
+        if contentFullscreen, let full = splits.fullscreenTabID, views[full] != nil { return [full] }
         if let split = activeSplit { return split.tabs }
         return visibleTabID.map { [$0] } ?? []
     }
@@ -202,8 +225,9 @@ extension BrowserStore {
             : Set(panes.filter { views[$0] != nil })
         splits.keepAwakePanes(backgroundPanes)
         let descriptors: [SplitPaneDescriptor] = panes.compactMap { id in
-            guard let tab = core.tab(id: id), let view = views[id] else { return nil }
-            let pinned = isPinned(id, in: activeSpace) || isFavorite(id, in: activeSpace)
+            guard !isInLittleWindow(id), let tab = core.tab(id: id), let view = views[id],
+                  view.superview === webContainer else { return nil }
+            let pinned = tab.pinnedUrl != nil || isFavorite(id, in: activeSpace)
             return SplitPaneDescriptor(tab: tab, view: view, focused: id == visibleTabID, pinned: pinned)
         }
         let ratios = activeSplit?.ratios.map(CGFloat.init) ?? []
@@ -250,6 +274,7 @@ extension BrowserStore {
         MainActor.assumeIsolated {
             guard canOpenTab(url, from: view) else { return }
             let spaceID = space(owning: view.tabID)?.id ?? activeSpace.id
+            if isInLittleWindow(view.tabID) { putBackLittleWindow(view.tabID) }
             if spaceID != activeSpace.id || view.tabID != visibleTabID {
                 select(view.tabID, in: spaceID)
             }

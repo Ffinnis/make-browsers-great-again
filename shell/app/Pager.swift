@@ -183,6 +183,7 @@ final class WebContainerView: NSView {
     var viewport: ((MBWebView) -> NSSize?)?
     var onPageAreaChange: (() -> Void)?
     var pageArea = NSRect.zero
+    var paneCornerRadius: CGFloat = 8
     var heldSize: NSSize? {
         didSet {
             guard heldSize != oldValue else { return }
@@ -658,6 +659,7 @@ final class PageCardView: NSView {
                                         cornerHeight: shadowLayer.cornerRadius, transform: nil)
         shadowLayer.isHidden = !isCard
         CATransaction.commit()
+        container.paneCornerRadius = cornerRadius
         container.cornerRadius = isCard ? cornerRadius : 0
     }
 

@@ -222,7 +222,6 @@ final class BrowserStore: NSObject {
     private var ownSpace: UInt64
     private var ownTabs: [UInt64: UInt64?]
     private var coreSnapshot: Snapshot
-    private var keptAwake: UInt64?
     private(set) var visibleTabElsewhere = false {
         didSet { if visibleTabElsewhere != oldValue { changed(.elsewhere) } }
     }
@@ -377,6 +376,15 @@ final class BrowserStore: NSObject {
         passwords.forget(id)
         devStates[id]?.picking = false
         if pausedMediaTab == id { pausedMediaTab = nil }
+        if splits.fullscreenTabID == id {
+            splits.fullscreenTabID = nil
+            contentFullscreen = false
+            if enteredFullscreenForContent, window?.styleMask.contains(.fullScreen) == true {
+                enteredFullscreenForContent = false
+                window?.toggleFullScreen(nil)
+            }
+            updateTrafficLights()
+        }
         webContainer.stopDrawing(view)
         view.close()
     }
@@ -1126,7 +1134,6 @@ extension BrowserStore {
         Self.open.remove(self)
         if isFront { Self.front = nil }
         splits.tearDown()
-        keepAwake(nil)
         for id in Array(views.keys) {
             dropView(id)
             core.setLive(id: id, live: false)
@@ -1216,6 +1223,7 @@ extension BrowserStore {
 
     private func release(_ id: UInt64) -> LoadedTab? {
         guard littleWindows[id] == nil, let view = views.removeValue(forKey: id) else { return nil }
+        webContainer.splitStage.resetLayer(of: view)
         let tab = LoadedTab(view: view, nav: navStates.removeValue(forKey: id), dev: devStates.removeValue(forKey: id),
                             report: devReports.removeValue(forKey: id), blocked: blockedCounts.removeValue(forKey: id),
                             console: consoleLogs.removeValue(forKey: id), network: networkLogs.removeValue(forKey: id))
@@ -1224,14 +1232,6 @@ extension BrowserStore {
         if pausedMediaTab == id { pausedMediaTab = nil }
         setNeedsRefresh()
         return tab
-    }
-
-    private func keepAwake(_ id: UInt64?) {
-        guard id != keptAwake else { return }
-        if let old = keptAwake { core.setShownElsewhere(id: old, shown: false) }
-        if let id { core.setShownElsewhere(id: id, shown: true) }
-        keptAwake = id
-        setNeedsRefresh()
     }
 }
 
@@ -1596,7 +1596,9 @@ extension BrowserStore: MBWebViewDelegate {
 
     func windowExitedFullscreen() {
         enteredFullscreenForContent = false
-        if contentFullscreen { visibleView?.exitFullscreen() }
+        let target = splits.fullscreenTabID.flatMap { views[$0] } ?? visibleView
+        splits.fullscreenTabID = nil
+        if contentFullscreen { target?.exitFullscreen() }
     }
 
     nonisolated func webView(_ view: MBWebView, opensExtensionsPage url: String, fromPage page: String) {
@@ -1631,7 +1633,7 @@ extension BrowserStore: MBWebViewDelegate {
     nonisolated func webViewRendererDidTerminate(_ view: MBWebView) {
         MainActor.assumeIsolated {
             guard isCurrent(view) else { return }
-            if view.tabID == visibleTabID {
+            if isVisiblePane(view.tabID) {
                 let repeated = navStates[view.tabID, default: NavState()].recordTermination()
                 webView(view, didChangeLoading: false, canGoBack: view.canGoBack, canGoForward: view.canGoForward)
                 if repeated {

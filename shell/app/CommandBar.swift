@@ -225,6 +225,7 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         var seen = Set<UInt64>()
         for tab in store.orderedTabs where !seen.contains(tab.id) {
             seen.insert(tab.id)
+            if mode == .newSplit, !store.canSplitWithActive(tab.id) || store.isVisiblePane(tab.id) { continue }
             let item = Item.tab(tab)
             if openTabs[tab.url] == nil { openTabs[tab.url] = item }
             if tabs.count < 5, matches(query, tab.title, tab.url) { tabs.append(item) }
@@ -303,7 +304,7 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             cell.set(symbol: "clock", title: page.title.isEmpty ? address : page.title, subtitle: address)
         case .tab(let tab):
             cell.set(image: FaviconCache.shared.image(for: tab), title: tab.displayTitle, subtitle: tab.host,
-                     chip: "Switch to Tab")
+                     chip: mode == .newSplit ? "Split View" : "Switch to Tab")
         case .space(let space, let index):
             cell.set(emoji: space.icon.isEmpty ? "•" : space.icon, title: space.name, chip: index < 9 ? "⌃\(index + 1)" : nil)
         case .action(let id):

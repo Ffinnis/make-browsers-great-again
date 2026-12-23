@@ -14,6 +14,7 @@ final class SplitStage {
     private var dividers: [SplitDividerView] = []
     private(set) var paneFrames: [UInt64: NSRect] = [:]
     private(set) var focusedContentFrame: NSRect = .zero
+    private var layoutWidth: CGFloat = 0
     private var draggingDivider: (index: Int, startX: CGFloat, startRatios: [CGFloat])?
 
     private static let all = NSMapTable<WebContainerView, SplitStage>.weakToStrongObjects()
@@ -35,6 +36,7 @@ final class SplitStage {
         self.store = store
         let previousViews = panes.map(\.view)
         let wasSplit = isSplit
+        if descriptors.count != previousViews.count { draggingDivider = nil }
         panes = descriptors
         if draggingDivider == nil {
             self.ratios = Self.normalized(ratios, count: descriptors.count)
@@ -44,13 +46,16 @@ final class SplitStage {
             clearSplitChrome(previousViews: previousViews, keeping: descriptors.first?.view)
             let focused = descriptors.first?.view
             container.show(focused, crossfade: crossfade && !wasSplit)
-            if wasSplit { container.onPageAreaChange?() }
+            if wasSplit {
+                container.placeCurrent()
+                container.onPageAreaChange?()
+            }
             return
         }
 
         let activeViews = Set(descriptors.map { ObjectIdentifier($0.view) })
-        for view in previousViews where !activeViews.contains(ObjectIdentifier(view)) {
-            resetViewLayer(view)
+        for view in previousViews where view.superview === container && !activeViews.contains(ObjectIdentifier(view)) {
+            resetLayer(of: view)
             view.isHidden = true
         }
         container.syncSplitCurrent(focused: descriptors.first { $0.focused }?.view ?? descriptors.first?.view,
@@ -71,10 +76,11 @@ final class SplitStage {
     func layout(in area: NSRect, held: NSRect) -> NSRect {
         guard isSplit else { return area }
         let count = panes.count
+        layoutWidth = area.width
         let totalGap = Self.gap * CGFloat(count - 1)
         let usable = max(area.width - totalGap, CGFloat(count))
         let widths = Self.widths(for: usable, ratios: Self.normalized(ratios, count: count))
-        let radius = container.cornerRadius
+        let radius = container.paneCornerRadius
         paneFrames = [:]
         focusedContentFrame = area
 
@@ -120,8 +126,8 @@ final class SplitStage {
     private func clearSplitChrome(previousViews: [MBWebView], keeping: MBWebView?) {
         draggingDivider = nil
         paneFrames = [:]
-        for view in previousViews {
-            resetViewLayer(view)
+        for view in previousViews where view.superview === container {
+            resetLayer(of: view)
             if view !== keeping { view.isHidden = true }
         }
         for card in cards { card.removeFromSuperview() }
@@ -161,7 +167,8 @@ final class SplitStage {
         guard let drag = draggingDivider else { return }
         let count = panes.count
         let totalGap = Self.gap * CGFloat(count - 1)
-        let usable = max(container.bounds.width - totalGap, 1)
+        let baseWidth = layoutWidth > 0 ? layoutWidth : container.bounds.width
+        let usable = max(baseWidth - totalGap, 1)
         let minRatio = min(Self.minPaneWidth / usable, 0.45 / CGFloat(max(count - 1, 1)))
         let pairSum = drag.startRatios[drag.index] + drag.startRatios[drag.index + 1]
         let delta = (x - drag.startX) / usable
@@ -191,12 +198,15 @@ final class SplitStage {
         CATransaction.setDisableActions(true)
         view.layer?.cornerRadius = radius
         view.layer?.cornerCurve = .continuous
-        view.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        let bottomCorners: CACornerMask = view.layer?.isGeometryFlipped == true
+            ? [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+            : [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        view.layer?.maskedCorners = bottomCorners
         view.layer?.masksToBounds = radius > 0
         CATransaction.commit()
     }
 
-    private func resetViewLayer(_ view: MBWebView) {
+    func resetLayer(of view: MBWebView) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         view.layer?.cornerRadius = 0
@@ -335,7 +345,7 @@ private final class SplitPaneHeaderView: FlippedView {
         title.stringValue = host.isEmpty ? pane.tab.displayTitle : host
         title.alphaValue = pane.focused ? 0.92 : 0.58
         icon.alphaValue = pane.focused ? 1 : 0.7
-        close.setSymbol(pane.pinned ? "minus" : "xmark")
+        close.setSymbol(pane.pinned ? "minus" : "xmark", size: 10)
         close.toolTip = pane.pinned ? "Unload Pane" : "Close Pane"
         needsLayout = true
     }
@@ -404,7 +414,9 @@ private final class SplitDividerView: HoverView {
     }
 
     override func updateLayer() {
-        pill.backgroundColor = Theme.faint(dragging ? 0.5 : 0.3).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            pill.backgroundColor = Theme.faint(dragging ? 0.5 : 0.3).cgColor
+        }
         pill.opacity = (hovering || dragging) ? 1 : 0
     }
 
@@ -465,5 +477,16 @@ extension WebContainerView {
 
     func splitPaneID(at point: NSPoint) -> UInt64? {
         splitStage.paneID(at: point)
+    }
+
+    func focusedCardRect(in cardBounds: NSRect) -> NSRect {
+        guard isSplit, pageArea.width > 0 else { return cardBounds }
+        return NSRect(x: pageArea.minX, y: cardBounds.height - pageArea.maxY, width: pageArea.width, height: pageArea.height)
+    }
+
+    func devToolbarRect(in cardBounds: NSRect) -> NSRect {
+        let width = pageArea.width > 0 ? pageArea.width : cardBounds.width
+        let x = pageArea.width > 0 ? pageArea.minX : 0
+        return NSRect(x: x, y: cardBounds.height - pageArea.minY - DevToolbarView.height, width: width, height: DevToolbarView.height)
     }
 }

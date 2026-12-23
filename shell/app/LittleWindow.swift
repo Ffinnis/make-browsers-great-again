@@ -144,6 +144,13 @@ private final class LittleWindowView: FlippedView {
     func host(_ view: NSView, cornerRadius: CGFloat) {
         container.layer?.cornerRadius = cornerRadius
         view.removeFromSuperview()
+        if let layer = view.layer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.cornerRadius = 0
+            layer.masksToBounds = false
+            CATransaction.commit()
+        }
         view.frame = container.bounds
         view.autoresizingMask = [.width, .height]
         view.isHidden = false
