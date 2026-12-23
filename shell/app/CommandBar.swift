@@ -22,7 +22,7 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         case go(String)
         case search(String)
         case page(HistoryItem)
-        case tab(TabInfo, spaceID: UInt64)
+        case tab(TabInfo)
         case space(SpaceInfo, index: Int)
         case action(String)
         case closed(TabInfo)
@@ -219,14 +219,11 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         var tabs: [Item] = []
         var openTabs: [String: Item] = [:]
         var seen = Set<UInt64>()
-        let spaces = [store.activeSpace] + store.snapshot.spaces.filter { $0.id != store.activeSpace.id }
-        for space in spaces {
-            for tab in space.favorites + space.pinned.compactMap(\.tab) + space.today where !seen.contains(tab.id) {
-                seen.insert(tab.id)
-                let item = Item.tab(tab, spaceID: space.id)
-                if openTabs[tab.url] == nil { openTabs[tab.url] = item }
-                if tabs.count < 5, matches(query, tab.title, tab.url) { tabs.append(item) }
-            }
+        for tab in store.orderedTabs where !seen.contains(tab.id) {
+            seen.insert(tab.id)
+            let item = Item.tab(tab)
+            if openTabs[tab.url] == nil { openTabs[tab.url] = item }
+            if tabs.count < 5, matches(query, tab.title, tab.url) { tabs.append(item) }
         }
 
         var top: [Item] = []
@@ -300,11 +297,8 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         case .page(let page):
             let address = Self.address(page.url)
             cell.set(symbol: "clock", title: page.title.isEmpty ? address : page.title, subtitle: address)
-        case .tab(let tab, let spaceID):
-            let subtitle = spaceID != store.activeSpace.id
-                ? store.snapshot.spaces.first { $0.id == spaceID }.map { "\($0.icon) \($0.name)" } ?? tab.host
-                : tab.host
-            cell.set(image: FaviconCache.shared.image(for: tab), title: tab.displayTitle, subtitle: subtitle,
+        case .tab(let tab):
+            cell.set(image: FaviconCache.shared.image(for: tab), title: tab.displayTitle, subtitle: tab.host,
                      chip: "Switch to Tab")
         case .space(let space, let index):
             cell.set(emoji: space.icon.isEmpty ? "•" : space.icon, title: space.name, chip: index < 9 ? "⌃\(index + 1)" : nil)
@@ -357,9 +351,9 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             store.search(query, mode: mode)
         case .page(let page):
             store.submit(page.url, mode: mode)
-        case .tab(let tab, let spaceID):
+        case .tab(let tab):
             store.commandBar = nil
-            store.select(tab.id, in: spaceID)
+            store.select(tab.id)
         case .space(let space, _):
             store.commandBar = nil
             store.activateSpace(space.id)
