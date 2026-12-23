@@ -214,7 +214,7 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         guard !query.isEmpty else { return [] }
         let resolved = store.core.resolveInput(text: query)
         let isAddress = resolved != store.core.searchUrl(text: query)
-        let history = store.core.suggestHistory(query: query, limit: 8)
+        let history = store.core.suggestHistory(profileId: store.activeSpace.profileId, query: query, limit: 8)
 
         var tabs: [Item] = []
         var openTabs: [String: Item] = [:]
@@ -667,7 +667,7 @@ struct CommandAction {
                 }
             },
             Self(id: "clear-history", title: "Clear History", symbol: "clock.arrow.circlepath", keywords: ["forget", "privacy"]) {
-                store.core.clearHistory()
+                store.core.clearHistory(profileId: store.activeSpace.profileId)
                 store.showToast(Toast(message: "History cleared", symbol: "clock.arrow.circlepath"))
             },
         ]

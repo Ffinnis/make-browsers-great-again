@@ -436,11 +436,17 @@ impl BrowserCore {
         let _ = fs::create_dir_all(&data_dir);
         let data_dir = fs::canonicalize(&data_dir).unwrap_or(data_dir);
         let mut state = load_state(&data_dir);
-        let history = load_history(&data_dir);
+        let mut history = load_history(&data_dir);
+        let profiles: Vec<Id> = state.profiles.iter().map(|p| p.id).collect();
+        let mut history_dirty = false;
+        if let [only] = profiles.as_slice() {
+            history_dirty |= history.assign_unowned(*only);
+        }
+        history_dirty |= history.keep_profiles(&profiles);
         let mut downloads = load_downloads(&data_dir);
         let downloads_dirty = downloads.interrupt();
         let mut passwords = load_passwords(&data_dir);
-        passwords.keep_profiles(&state.profiles.iter().map(|p| p.id).collect::<Vec<_>>());
+        passwords.keep_profiles(&profiles);
         let blocker = blocker::Blocker::new(state.block_ads, state.ads_allowed.iter().cloned());
         for id in std::mem::take(&mut state.doomed_profiles) {
             let _ = fs::remove_dir_all(profile_dir_in(&data_dir, id));
@@ -451,7 +457,7 @@ impl BrowserCore {
                 state,
                 dirty: true,
                 history,
-                history_dirty: false,
+                history_dirty,
                 downloads,
                 downloads_dirty,
                 revision: 1,
@@ -565,6 +571,9 @@ impl BrowserCore {
         let profiles: Vec<Id> = inner.state.profiles.iter().map(|p| p.id).collect();
         inner.passwords.keep_profiles(&profiles);
         inner.passwords_dirty = true;
+        if inner.history.keep_profiles(&profiles) {
+            inner.history_dirty = true;
+        }
         Some(closed)
     }
 
@@ -596,8 +605,10 @@ impl BrowserCore {
         let id = self.mutate(|s, now| s.open_tab(space_id, &url, activate, now))?;
         let mut inner = self.lock();
         if !inner.state.is_ephemeral_tab(id) {
-            inner.history.record(&url, now_ms());
-            inner.history_dirty = true;
+            if let Some(profile) = inner.state.profile_of_tab(id) {
+                inner.history.record(profile, &url, now_ms());
+                inner.history_dirty = true;
+            }
         }
         Some(id)
     }
@@ -620,38 +631,41 @@ impl BrowserCore {
             if inner.state.is_ephemeral_tab(id) {
                 return;
             }
+            let Some(profile) = inner.state.profile_of_tab(id) else {
+                return;
+            };
             let page = inner.state.tabs[&id].url.clone();
             if url_changed {
-                inner.history.record(&page, now_ms());
+                inner.history.record(profile, &page, now_ms());
             }
             if let Some(title) = title.filter(|t| !t.is_empty()) {
-                inner.history.set_title(&page, &title);
+                inner.history.set_title(profile, &page, &title);
             }
             inner.history_dirty = true;
         }
     }
 
-    pub fn suggest_history(&self, query: String, limit: u32) -> Vec<HistoryItem> {
+    pub fn suggest_history(&self, profile_id: u64, query: String, limit: u32) -> Vec<HistoryItem> {
         self.lock()
             .history
-            .suggest(&query, limit as usize, now_ms())
+            .suggest(profile_id, &query, limit as usize, now_ms())
             .into_iter()
             .map(|m| HistoryItem { url: m.url, title: m.title, site_prefix: m.site_prefix })
             .collect()
     }
 
-    pub fn recent_history(&self, limit: u32) -> Vec<HistoryItem> {
+    pub fn recent_history(&self, profile_id: u64, limit: u32) -> Vec<HistoryItem> {
         self.lock()
             .history
-            .recent(limit as usize)
+            .recent(profile_id, limit as usize)
             .into_iter()
             .map(|m| HistoryItem { url: m.url, title: m.title, site_prefix: m.site_prefix })
             .collect()
     }
 
-    pub fn clear_history(&self) {
+    pub fn clear_history(&self, profile_id: u64) {
         let mut inner = self.lock();
-        inner.history.clear();
+        inner.history.clear(profile_id);
         inner.history_dirty = true;
     }
 
@@ -726,10 +740,10 @@ impl BrowserCore {
         self.mutate(|s, now| s.step_away(id, now))
     }
 
-    pub fn closed_tabs(&self, limit: u32, private_space: Option<u64>) -> Vec<TabInfo> {
+    pub fn closed_tabs(&self, limit: u32, space_id: u64) -> Vec<TabInfo> {
         let inner = self.lock();
         let s = &inner.state;
-        s.closed_tabs(private_space).take(limit as usize).map(|t| tab_info(s, t)).collect()
+        s.closed_tabs(space_id).take(limit as usize).map(|t| tab_info(s, t)).collect()
     }
 
     pub fn idle_today_count(&self, space_id: u64, hours: u32) -> u32 {

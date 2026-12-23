@@ -33,7 +33,7 @@ final class HistoryMenu: NSObject, NSMenuDelegate {
             recentlyClosed.submenu?.addItem(item)
         }
         menu.addItem(recentlyClosed)
-        let pages = store.core.recentHistory(limit: UInt32(Self.recentCount))
+        let pages = store.core.recentHistory(profileId: store.activeSpace.profileId, limit: UInt32(Self.recentCount))
         if !pages.isEmpty {
             let separator = NSMenuItem.separator()
             separator.tag = Self.dynamicTag

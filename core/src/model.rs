@@ -634,8 +634,8 @@ impl State {
         }
     }
 
-    pub fn closed_tabs(&self, private_space: Option<Id>) -> impl Iterator<Item = &Tab> {
-        self.closed.iter().rev().filter(move |c| self.closed_in(c, private_space)).flat_map(|c| c.tabs.iter())
+    pub fn closed_tabs(&self, space_id: Id) -> impl Iterator<Item = &Tab> {
+        self.closed.iter().rev().filter(move |c| c.space_id == space_id).flat_map(|c| c.tabs.iter())
     }
 
     pub fn reopen_last(&mut self, private_space: Option<Id>) -> Option<(Id, Vec<Id>)> {

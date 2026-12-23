@@ -628,28 +628,28 @@ fn history_ranks_sites_starting_with_the_query_first() {
     let day = 86_400_000;
     let mut h = History::default();
     for _ in 0..30 {
-        h.record("https://news.example.com/github-trends", 10 * day);
+        h.record(1, "https://news.example.com/github-trends", 10 * day);
     }
-    h.record("https://github.com/rust-lang/rust", 40 * day);
-    h.record("about:blank", 40 * day);
-    h.set_title("https://github.com/rust-lang/rust", "rust-lang/rust");
-    let found = h.suggest("git", 5, 40 * day);
+    h.record(1, "https://github.com/rust-lang/rust", 40 * day);
+    h.record(1, "about:blank", 40 * day);
+    h.set_title(1, "https://github.com/rust-lang/rust", "rust-lang/rust");
+    let found = h.suggest(1, "git", 5, 40 * day);
     assert_eq!(found[0].url, "https://github.com/rust-lang/rust");
     assert!(found[0].site_prefix);
     assert_eq!(found.len(), 2);
-    assert!(h.suggest("rust lang", 5, 40 * day).iter().any(|m| m.title == "rust-lang/rust"));
-    assert!(h.suggest("blank", 5, 40 * day).is_empty());
+    assert!(h.suggest(1, "rust lang", 5, 40 * day).iter().any(|m| m.title == "rust-lang/rust"));
+    assert!(h.suggest(1, "blank", 5, 40 * day).is_empty());
 }
 
 #[test]
 fn recent_history_lists_the_latest_visits_first() {
     use history::History;
     let mut h = History::default();
-    h.record("https://a.example.com/", 1);
-    h.record("https://b.example.com/", 2);
-    h.record("https://c.example.com/", 3);
-    h.record("https://a.example.com/", 4);
-    let urls: Vec<String> = h.recent(2).into_iter().map(|m| m.url).collect();
+    h.record(1, "https://a.example.com/", 1);
+    h.record(1, "https://b.example.com/", 2);
+    h.record(1, "https://c.example.com/", 3);
+    h.record(1, "https://a.example.com/", 4);
+    let urls: Vec<String> = h.recent(1, 2).into_iter().map(|m| m.url).collect();
     assert_eq!(urls, ["https://a.example.com/", "https://c.example.com/"]);
 }
 
@@ -659,10 +659,10 @@ fn frequent_visits_last_month_beat_one_visit_today() {
     let day = 86_400_000;
     let mut h = History::default();
     for i in 0..30 {
-        h.record("https://daily.example.com/", i * day);
+        h.record(1, "https://daily.example.com/", i * day);
     }
-    h.record("https://once.example.com/", 60 * day);
-    let found = h.suggest("example", 2, 60 * day);
+    h.record(1, "https://once.example.com/", 60 * day);
+    let found = h.suggest(1, "example", 2, 60 * day);
     assert_eq!(found[0].url, "https://daily.example.com/");
 }
 
@@ -671,18 +671,79 @@ fn navigations_are_recorded_in_history_and_persisted() {
     let dir = temp_dir("history");
     let core = BrowserCore::new(dir.clone());
     let space = core.snapshot().spaces[0].id;
+    let profile = core.snapshot().spaces[0].profile_id;
     let tab = core.open_tab(space, "https://a.example.com/".into(), true).unwrap();
     core.update_tab(tab, Some("https://b.example.com/page".into()), None);
     core.update_tab(tab, None, Some("Page B".into()));
     assert!(core.persist());
     let reopened = BrowserCore::new(dir.clone());
-    let found = reopened.suggest_history("b.ex".into(), 5);
+    let found = reopened.suggest_history(profile, "b.ex".into(), 5);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].title, "Page B");
-    assert_eq!(reopened.suggest_history("a.example".into(), 5).len(), 1);
-    reopened.clear_history();
-    assert!(reopened.suggest_history("b.ex".into(), 5).is_empty());
+    assert_eq!(reopened.suggest_history(profile, "a.example".into(), 5).len(), 1);
+    reopened.clear_history(profile);
+    assert!(reopened.suggest_history(profile, "b.ex".into(), 5).is_empty());
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn history_and_closed_tabs_stay_isolated_per_profile_and_space() {
+    let dir = temp_dir("history-profiles");
+    let core = BrowserCore::new(dir.clone());
+    let home_space = core.snapshot().spaces[0].id;
+    let home_profile = core.snapshot().spaces[0].profile_id;
+    let work_profile = core.create_profile("Work".into());
+    let work_space = core.create_space("Work".into(), "💼".into(), 0, work_profile);
+
+    let home_tab = core.open_tab(home_space, "https://personal.example/".into(), true).unwrap();
+    let work_tab = core.open_tab(work_space, "https://work.atlassian.net/".into(), true).unwrap();
+    core.update_tab(work_tab, None, Some("Jira".into()));
+
+    assert!(core.suggest_history(home_profile, "atlassian".into(), 5).is_empty());
+    assert_eq!(core.suggest_history(work_profile, "atlassian".into(), 5).len(), 1);
+    assert!(core.suggest_history(work_profile, "personal".into(), 5).is_empty());
+    assert_eq!(core.recent_history(home_profile, 5).len(), 1);
+    assert_eq!(core.recent_history(work_profile, 5).len(), 1);
+
+    core.close_tab(home_tab);
+    core.close_tab(work_tab);
+    assert_eq!(core.closed_tabs(10, home_space).iter().map(|t| t.id).collect::<Vec<_>>(), vec![home_tab]);
+    assert_eq!(core.closed_tabs(10, work_space).iter().map(|t| t.id).collect::<Vec<_>>(), vec![work_tab]);
+
+    core.clear_history(home_profile);
+    assert!(core.recent_history(home_profile, 5).is_empty());
+    assert_eq!(core.recent_history(work_profile, 5).len(), 1);
+
+    core.delete_space(work_space);
+    assert!(core.delete_profile(work_profile).is_some());
+    assert!(core.recent_history(work_profile, 5).is_empty());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn legacy_history_migrates_for_one_profile_and_drops_for_multiple() {
+    let legacy = r#"{"visits":[{"url":"https://old.example/","title":"Old","count":2,"last_ms":10}]}"#;
+
+    let single = temp_dir("history-legacy-single");
+    let core = BrowserCore::new(single.clone());
+    let profile = core.snapshot().spaces[0].profile_id;
+    assert!(core.persist());
+    fs::write(Path::new(&single).join(HISTORY_FILE), legacy).unwrap();
+    let reopened = BrowserCore::new(single.clone());
+    assert_eq!(reopened.suggest_history(profile, "old".into(), 5).len(), 1);
+    let _ = fs::remove_dir_all(single);
+
+    let multi = temp_dir("history-legacy-multi");
+    let core = BrowserCore::new(multi.clone());
+    let p1 = core.snapshot().spaces[0].profile_id;
+    let p2 = core.create_profile("Work".into());
+    core.create_space("Work".into(), "💼".into(), 0, p2);
+    assert!(core.persist());
+    fs::write(Path::new(&multi).join(HISTORY_FILE), legacy).unwrap();
+    let reopened = BrowserCore::new(multi.clone());
+    assert!(reopened.suggest_history(p1, "old".into(), 5).is_empty());
+    assert!(reopened.suggest_history(p2, "old".into(), 5).is_empty());
+    let _ = fs::remove_dir_all(multi);
 }
 
 #[test]
@@ -755,7 +816,7 @@ fn closing_clearing_and_deleting_folders_can_be_undone() {
 
     s.clear_today(sp);
     assert!(s.spaces[0].today.is_empty());
-    assert_eq!(s.closed_tabs(None).map(|t| t.id).collect::<Vec<_>>(), vec![c, b, a]);
+    assert_eq!(s.closed_tabs(sp).map(|t| t.id).collect::<Vec<_>>(), vec![c, b, a]);
     assert_eq!(s.reopen_last(None), Some((sp, vec![c, b, a])));
     assert_eq!(s.spaces[0].today, vec![c, b, a]);
     assert!(!s.tabs[&a].live);
@@ -778,7 +839,7 @@ fn one_closed_tab_can_be_reopened_from_a_cleared_list() {
     s.clear_today(sp);
     assert_eq!(s.reopen_tab(a), Some(sp));
     assert_eq!(s.spaces[0].today, vec![a]);
-    assert_eq!(s.closed_tabs(None).map(|t| t.id).collect::<Vec<_>>(), vec![b]);
+    assert_eq!(s.closed_tabs(sp).map(|t| t.id).collect::<Vec<_>>(), vec![b]);
     assert_eq!(s.reopen_last(None), Some((sp, vec![b])));
     assert_eq!(s.spaces[0].today, vec![b, a]);
 }
@@ -1093,6 +1154,7 @@ fn private_spaces_are_left_out_of_the_saved_state_and_skip_history() {
     let dir = temp_dir("private-state");
     let core = BrowserCore::new(dir.clone());
     let home = core.snapshot().spaces[0].id;
+    let home_profile = core.snapshot().spaces[0].profile_id;
     let normal = core.open_tab(home, "https://normal.example/".into(), true).unwrap();
     let private = core.open_private_space();
     let snapshot = core.snapshot();
@@ -1105,8 +1167,10 @@ fn private_spaces_are_left_out_of_the_saved_state_and_skip_history() {
     core.update_tab(secret, Some("https://secret.example/next".into()), Some("Secret".into()));
     assert!(core.is_private_tab(secret));
     assert!(!core.is_private_tab(normal));
-    assert!(core.suggest_history("secret".into(), 5).is_empty());
-    assert_eq!(core.suggest_history("normal".into(), 5).len(), 1);
+    assert!(core.suggest_history(home_profile, "secret".into(), 5).is_empty());
+    assert!(core.suggest_history(space.profile_id, "secret".into(), 5).is_empty());
+    assert!(core.suggest_history(space.profile_id, "normal".into(), 5).is_empty());
+    assert_eq!(core.suggest_history(home_profile, "normal".into(), 5).len(), 1);
     assert!(core.persist());
 
     let saved = fs::read_to_string(Path::new(&dir).join(STATE_FILE)).unwrap();
@@ -1216,8 +1280,8 @@ fn closed_private_tabs_reopen_only_in_their_window() {
     let secret = s.open_tab(private, "https://secret.example/", true, 2).unwrap();
     s.close_tab(normal, 3);
     s.close_tab(secret, 4);
-    assert_eq!(s.closed_tabs(None).map(|t| t.id).collect::<Vec<_>>(), vec![normal]);
-    assert_eq!(s.closed_tabs(Some(private)).map(|t| t.id).collect::<Vec<_>>(), vec![secret]);
+    assert_eq!(s.closed_tabs(home).map(|t| t.id).collect::<Vec<_>>(), vec![normal]);
+    assert_eq!(s.closed_tabs(private).map(|t| t.id).collect::<Vec<_>>(), vec![secret]);
     assert_eq!(s.reopen_last(None), Some((home, vec![normal])));
     assert!(s.reopen_last(None).is_none());
     assert_eq!(s.reopen_last(Some(private)), Some((private, vec![secret])));

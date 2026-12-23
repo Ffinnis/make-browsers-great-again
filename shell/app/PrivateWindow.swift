@@ -31,7 +31,7 @@ extension BrowserStore {
     }
 
     func closedTabs(limit: UInt32) -> [TabInfo] {
-        core.closedTabs(limit: limit, privateSpace: privateSpace)
+        core.closedTabs(limit: limit, spaceId: activeSpace.id)
     }
 
     func openInPrivateSpace(_ url: String) {
