@@ -29,6 +29,7 @@ enum SidebarLayout: String, CaseIterable {
 enum CommandBarMode: Equatable {
     case newTab
     case editCurrent
+    case newSplit
 }
 
 struct Toast: Identifiable, Equatable {
@@ -171,7 +172,7 @@ final class BrowserStore: NSObject {
     private(set) var pageColors: [String: RGB] = [:] {
         didSet { changed(.pageColors) }
     }
-    private(set) var dragOverPage: UInt64? {
+    private(set) var dragOverPage: PageDropTarget? {
         didSet { if dragOverPage != oldValue { changed(.dragOverPage) } }
     }
 
@@ -318,22 +319,10 @@ final class BrowserStore: NSObject {
 
     private func syncWebViews() {
         let visible = visibleTabID
-        if let id = visible, views[id] == nil, let tab = core.tab(id: id) {
-            if let holder = Self.holder(of: id) {
-                if isFront || !holder.isShowing(id) { adopt(id, from: holder) }
-            } else {
-                createView(for: tab)
-            }
-        }
-        visibleTabElsewhere = visible.map { views[$0] == nil && Self.holder(of: $0) != nil } ?? false
-        syncMirror()
-        keepAwake(isFront || window?.isVisible != true ? nil : visible.flatMap { views[$0] != nil ? $0 : nil })
-        if let id = visible, core.thaw(id: id) {
-            views[id]?.setFrozen(false)
-        }
         let switchedSpace = shownSpace != nil && shownSpace != snapshot.activeSpace
         shownSpace = snapshot.activeSpace
-        webContainer.show(visible.flatMap { views[$0] }, crossfade: switchedSpace)
+        visibleTabElsewhere = syncSplitViews(switchedSpace: switchedSpace)
+        syncMirror()
         nav = visible.flatMap { navStates[$0] } ?? NavState()
         publishBlockedCount()
         if lastVisibleTab != visible {
@@ -354,7 +343,7 @@ final class BrowserStore: NSObject {
         }
     }
 
-    private func createView(for tab: TabInfo) {
+    func createView(for tab: TabInfo) {
         guard Self.holder(of: tab.id) == nil, let profile = core.profileOfTab(tabId: tab.id) else { return }
         let url = tab.url.isEmpty ? "about:blank" : tab.url
         let view = MBWebView(url: url, profilePath: core.profileDir(profileId: profile), tabID: tab.id)
@@ -400,7 +389,7 @@ final class BrowserStore: NSObject {
         window?.makeFirstResponder(nil)
     }
 
-    private func focusVisibleContent() {
+    func focusVisibleContent() {
         if let id = visibleTabID { views[id]?.focusContent() }
     }
 
@@ -453,6 +442,7 @@ final class BrowserStore: NSObject {
             showExtensions(url: url)
             return
         }
+        if mode == .newSplit { return openInSplitView(url) }
         if mode == .editCurrent, let id = visibleTabID {
             core.updateTab(id: id, url: url, title: nil)
             views[id]?.loadURL(url)
@@ -736,7 +726,7 @@ final class BrowserStore: NSObject {
         var found: (TabInfo, SpaceInfo)?
         for space in snapshot.spaces {
             for tab in space.favorites + space.pinned.compactMap(\.tab) + space.today
-                where tab.id != visibleTabID && tab.live && (tab.audible || tab.id == pausedMediaTab)
+                where !isVisiblePane(tab.id) && tab.live && (tab.audible || tab.id == pausedMediaTab)
                 && !Self.open.allObjects.contains(where: { $0.isShowing(tab.id) }) {
                 if tab.id == pausedMediaTab { return (tab, space) }
                 if found == nil { found = (tab, space) }
@@ -767,9 +757,8 @@ final class BrowserStore: NSObject {
     }
 
     func warmSpace(_ id: UInt64) {
-        guard id != snapshot.activeSpace,
-              let tab = snapshot.spaces.first(where: { $0.id == id })?.activeTab else { return }
-        warmTab(tab)
+        guard id != snapshot.activeSpace, let space = snapshot.spaces.first(where: { $0.id == id }) else { return }
+        warmSpaceTabs(space)
     }
 
     func warmOtherSpaces() {
@@ -862,20 +851,15 @@ final class BrowserStore: NSObject {
 
     func dragMoved(to point: NSPoint) {
         guard let id = draggingItem else { return }
-        let overPage = core.tab(id: id) != nil && pageFrameOnScreen?.contains(point) == true
-            && sidebarFrameOnScreen?.contains(point) != true
-        dragOverPage = overPage ? id : nil
+        dragOverPage = updatePageDrop(for: id, at: point)
     }
 
     func endDrag(at point: NSPoint, accepted: Bool) {
         MBEngine.setRejectsDrops(false)
         let id = draggingItem
         draggingItem = nil
-        let overPage = dragOverPage != nil
         dragOverPage = nil
-        if let id, !accepted, overPage, core.tab(id: id) != nil {
-            openInLittleWindow(id, near: point)
-        }
+        if let id { finishPageDrop(tabID: id, accepted: accepted, at: point) }
     }
 
     func drop(_ board: NSPasteboard, on target: DropTarget, index: Int) -> Bool {
@@ -905,12 +889,12 @@ final class BrowserStore: NSObject {
         return true
     }
 
-    private var pageFrameOnScreen: NSRect? {
+    var pageFrameOnScreen: NSRect? {
         guard let window, webContainer.window === window else { return nil }
         return window.convertToScreen(webContainer.convert(webContainer.bounds, to: nil))
     }
 
-    private var sidebarFrameOnScreen: NSRect? {
+    var sidebarFrameOnScreen: NSRect? {
         guard let window, let sidebar = pager.sidebar, sidebar.window === window,
               !sidebar.isHiddenOrHasHiddenAncestor else { return nil }
         return window.convertToScreen(sidebar.convert(sidebar.bounds, to: nil))
@@ -937,6 +921,13 @@ final class BrowserStore: NSObject {
 
     func isInLittleWindow(_ tabID: UInt64) -> Bool {
         littleWindows[tabID] != nil
+    }
+
+    func putBackLittleWindow(_ tabID: UInt64) {
+        guard let little = littleWindows.removeValue(forKey: tabID) else { return }
+        core.setShownElsewhere(id: tabID, shown: false)
+        little.dismiss()
+        if let view = views[tabID] { webContainer.add(view) }
     }
 
     func littleWindowClosed(_ tabID: UInt64, select: Bool) {
@@ -1077,7 +1068,7 @@ final class BrowserStore: NSObject {
         for id in freezers { keeper(of: id).views[id]?.setFrozen(true) }
         if !archived.isEmpty || !sleepers.isEmpty || !freezers.isEmpty { setNeedsRefresh() }
         for store in Self.open.allObjects {
-            for (id, view) in store.views where id != store.visibleTabID { view.probeMedia() }
+            for (id, view) in store.views where !store.isVisiblePane(id) { view.probeMedia() }
         }
         updateCleanupOffer()
         if pressure == .normal { enforceMemoryLimit() }
@@ -1134,6 +1125,7 @@ extension BrowserStore {
     func windowClosed() {
         Self.open.remove(self)
         if isFront { Self.front = nil }
+        splits.tearDown()
         keepAwake(nil)
         for id in Array(views.keys) {
             dropView(id)
@@ -1161,8 +1153,8 @@ extension BrowserStore {
         Self.holder(of: id) ?? self
     }
 
-    private func isShowing(_ id: UInt64) -> Bool {
-        littleWindows[id] != nil || (visibleTabID == id && window?.isVisible == true)
+    func isShowing(_ id: UInt64) -> Bool {
+        littleWindows[id] != nil || (isVisiblePane(id) && window?.isVisible == true)
     }
 
     private func syncMirror() {
@@ -1209,7 +1201,7 @@ extension BrowserStore {
         let network: [NetworkEntry]?
     }
 
-    private func adopt(_ id: UInt64, from other: BrowserStore) {
+    func adopt(_ id: UInt64, from other: BrowserStore) {
         guard let tab = other.release(id) else { return }
         views[id] = tab.view
         navStates[id] = tab.nav
@@ -1587,7 +1579,9 @@ extension BrowserStore: MBWebViewDelegate {
     nonisolated func webView(_ view: MBWebView, didChangeFullscreen fullscreen: Bool) {
         MainActor.assumeIsolated {
             guard isCurrent(view), let window, view.window === window else { return }
+            splits.fullscreenTabID = fullscreen ? view.tabID : nil
             contentFullscreen = fullscreen
+            syncWebViews()
             let windowFullscreen = window.styleMask.contains(.fullScreen)
             if fullscreen, !windowFullscreen {
                 enteredFullscreenForContent = true

@@ -167,7 +167,7 @@ final class RootView: NSView {
         super.layout()
         backdrop.frame = bounds
         card.frame = NSIntegralRectWithOptions(currentCardFrame, .alignAllEdgesNearest)
-        card.isCard = chrome
+        card.isCard = chrome && !store.webContainer.isSplit
         let panels = min(sidebarSpring.value + railSpring.value, 1)
         card.cornerRadius = max(store.windowRadius - (5 + 3 * panels), 6)
         emptyHint.frame = card.bounds
@@ -175,9 +175,9 @@ final class RootView: NSView {
         dropPreview.frame = card.bounds
         let page = store.webContainer.pageArea
         progress.layout(in: page)
-        agentGlow.frame = card.bounds
+        agentGlow.frame = store.webContainer.isSplit && page.width > 0 ? page : card.bounds
         agentGlow.cornerRadius = card.isCard ? card.cornerRadius : 0
-        devToolbar.frame = NSRect(x: 0, y: card.bounds.height - DevToolbarView.height,
+        devToolbar.frame = NSRect(x: page.width > 0 ? page.minX : 0, y: card.bounds.height - DevToolbarView.height,
                                   width: page.width > 0 ? page.width : card.bounds.width, height: DevToolbarView.height)
         layoutInspector()
         let shown = sidebarShown, peeking = peekSpring.value
@@ -397,9 +397,9 @@ final class RootView: NSView {
     }
 
     private func updateDropPreview() {
-        if let id = store.dragOverPage, let tab = store.core.tab(id: id) {
+        if let target = store.dragOverPage, let tab = store.core.tab(id: target.tabID) {
             let appearing = dropPreview.isHidden
-            dropPreview.configure(tab)
+            dropPreview.configure(tab, target: target)
             dropPreview.layer?.anchorPoint = CGPoint(x: 0.5, y: 0.5)
             dropPreview.fade(visible: true, curve: Motion.settle)
             if appearing, !Motion.reduced, let layer = dropPreview.layer {

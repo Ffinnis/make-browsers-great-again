@@ -179,10 +179,10 @@ final class PagerModel {
 }
 
 final class WebContainerView: NSView {
-    private weak var current: MBWebView?
+    weak var current: MBWebView?
     var viewport: ((MBWebView) -> NSSize?)?
     var onPageAreaChange: (() -> Void)?
-    private(set) var pageArea = NSRect.zero
+    var pageArea = NSRect.zero
     var heldSize: NSSize? {
         didSet {
             guard heldSize != oldValue else { return }
@@ -199,7 +199,7 @@ final class WebContainerView: NSView {
     private lazy var devToolsHeader = DevToolsHeaderView { [weak self] in self?.current?.closeDevTools() }
     private weak var dockedWindow: NSWindow?
     private lazy var devToolsHandle = DevToolsResizeHandle { [weak self] x in self?.resizeDevTools(to: x) }
-    private let outOfSight = NSHashTable<MBWebView>.weakObjects()
+    let outOfSight = NSHashTable<MBWebView>.weakObjects()
     private let outOfSightTimers = NSMapTable<MBWebView, Timer>.weakToStrongObjects()
     private let drawingHolds = NSMapTable<MBWebView, NSNumber>.weakToStrongObjects()
 
@@ -234,6 +234,7 @@ final class WebContainerView: NSView {
     }
 
     override func resizeSubviews(withOldSize oldSize: NSSize) {
+        if isSplit { return placeCurrent() }
         let placed = current?.superview === self ? current : nil
         let mask = placed?.autoresizingMask ?? []
         placed?.autoresizingMask = []
@@ -291,7 +292,7 @@ final class WebContainerView: NSView {
 
 extension WebContainerView {
     func holdDrawing(_ view: MBWebView, grace: TimeInterval) -> (started: Bool, release: () -> Void) {
-        guard view.superview === self, view !== current else { return (false, {}) }
+        guard view.superview === self, view !== current, !splitStage.containsView(view) else { return (false, {}) }
         let started = view.isHidden
         if started {
             outOfSight.add(view)
@@ -333,7 +334,7 @@ extension WebContainerView {
     private func putAway(_ view: MBWebView) {
         outOfSight.remove(view)
         outOfSightTimers.removeObject(forKey: view)
-        guard view !== current, view.superview === self else { return }
+        guard view !== current, !splitStage.containsView(view), view.superview === self else { return }
         view.isHidden = true
         view.frame = bounds
     }
@@ -353,6 +354,7 @@ extension WebContainerView {
 
     func placeCurrent() {
         let area = placeDevTools()
+        if layoutSplitIfNeeded(in: area) { return }
         if area != pageArea {
             if area.size != pageArea.size, pageArea != .zero { followLive(from: pageArea.size, to: area.size) }
             pageArea = area
@@ -388,7 +390,7 @@ extension WebContainerView {
         for item in work { item() }
     }
 
-    private func held(_ area: NSRect) -> NSRect {
+    func held(_ area: NSRect) -> NSRect {
         var size = area.size
         if let heldSize {
             let docked = area.width < bounds.width

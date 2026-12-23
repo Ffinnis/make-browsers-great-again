@@ -33,6 +33,12 @@ enum Menus {
         }
         menu.add("Copy Link") { store.copyLink(tab.url) }
         menu.add("Duplicate") { store.duplicate(tab, in: space) }
+        if store.canSplitWithActive(tab.id), !store.isVisiblePane(tab.id) {
+            menu.add("Open in Split View") { store.splitTab(tab.id) }
+        }
+        if store.isInSplit(tab.id, in: space) {
+            menu.add("Separate from Split View") { store.unsplitTab(tab.id) }
+        }
         menu.add(store.isInLittleWindow(tab.id) ? "Show Little Window" : "Open in Little Window") {
             store.openInLittleWindow(tab.id)
         }

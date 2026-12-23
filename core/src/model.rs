@@ -194,6 +194,8 @@ pub struct State {
     pub ads_allowed: Vec<String>,
     #[serde(default = "default_convert_video")]
     pub convert_video: bool,
+    #[serde(default)]
+    pub splits: Vec<crate::split::Split>,
     #[serde(skip)]
     pub closed: Vec<Closed>,
     #[serde(skip)]
@@ -243,6 +245,7 @@ impl State {
             block_ads: true,
             ads_allowed: Vec::new(),
             convert_video: true,
+            splits: Vec::new(),
             closed: Vec::new(),
             shown_elsewhere: Vec::new(),
             normal_space: None,
@@ -323,6 +326,7 @@ impl State {
             self.tabs.remove(tab);
         }
         self.doomed_profiles.push(id);
+        self.prune_splits();
         Some(closed)
     }
 
@@ -379,6 +383,7 @@ impl State {
                 t.live = false;
             }
         }
+        self.prune_splits();
         ids
     }
 
@@ -399,6 +404,7 @@ impl State {
         if self.normal_space == Some(id) {
             self.normal_space = None;
         }
+        self.prune_splits();
         Some(closed)
     }
 
@@ -423,8 +429,10 @@ impl State {
     }
 
     fn touch_visible(&mut self, now: u64) {
-        if let Some(tab) = self.visible_tab().and_then(|id| self.tabs.get_mut(&id)) {
-            tab.last_active_ms = now;
+        for id in self.visible_tabs() {
+            if let Some(tab) = self.tabs.get_mut(&id) {
+                tab.last_active_ms = now;
+            }
         }
     }
 
@@ -466,8 +474,10 @@ impl State {
             self.touch_visible(now);
         }
         self.space_mut(space_id).expect("space checked above").active_tab = Some(tab_id);
-        if let Some(t) = self.tabs.get_mut(&tab_id) {
-            t.last_active_ms = now;
+        for id in self.visible_tabs_in(space_id) {
+            if let Some(t) = self.tabs.get_mut(&id) {
+                t.last_active_ms = now;
+            }
         }
     }
 
@@ -503,6 +513,7 @@ impl State {
                     t.url = home;
                 }
             }
+            self.unsplit_all_for_tab(id);
             false
         };
         let mut next_visible = None;
@@ -514,6 +525,7 @@ impl State {
                 }
             }
         }
+        self.prune_splits();
         if let Some(n) = next_visible.and_then(|n| self.tabs.get_mut(&n)) {
             n.last_active_ms = now;
         }
@@ -524,6 +536,9 @@ impl State {
         let space = self.space(self.active_space)?;
         if space.active_tab != Some(id) {
             return None;
+        }
+        if let Some(neighbor) = self.split_neighbor(space.id, id) {
+            return Some(neighbor);
         }
         if let Container::Today { space_id } = container {
             if space_id == space.id {
@@ -560,6 +575,7 @@ impl State {
             let indices = (0..tabs.len()).collect();
             self.remember(Closed { space_id, kind: ClosedKind::Today { indices }, tabs });
         }
+        self.prune_splits();
         closed
     }
 
@@ -617,6 +633,7 @@ impl State {
         if let Some((space_id, node, index, parent)) = removed {
             self.remember(Closed { space_id, kind: ClosedKind::Folder { node, parent, index }, tabs });
         }
+        self.prune_splits();
         closed
     }
 
@@ -723,6 +740,7 @@ impl State {
             return None;
         }
         let next = self.next_after_close(id, container, now);
+        self.unsplit_all_for_tab(id);
         self.space_mut(self.active_space)?.active_tab = next;
         if let Some(t) = next.and_then(|n| self.tabs.get_mut(&n)) {
             t.last_active_ms = now;
@@ -731,14 +749,14 @@ impl State {
     }
 
     pub fn idle_today(&self, space_id: Id, hours: u32, now: u64) -> Vec<Id> {
-        let visible = self.visible_tab();
+        let visible = self.visible_tabs();
         let after_ms = u64::from(hours) * 3_600_000;
         let Some(space) = self.space(space_id) else { return Vec::new() };
         space
             .today
             .iter()
             .copied()
-            .filter(|id| Some(*id) != visible)
+            .filter(|id| !visible.contains(id))
             .filter(|id| {
                 self.tabs.get(id).is_some_and(|t| {
                     !t.audible
@@ -768,6 +786,7 @@ impl State {
         }
         let tabs: Vec<Tab> = idle.iter().filter_map(|id| self.tabs.remove(id)).collect();
         self.remember(Closed { space_id, kind: ClosedKind::Today { indices }, tabs });
+        self.prune_splits();
         idle
     }
 
@@ -848,6 +867,7 @@ impl State {
                 space.active_tab = None;
             }
         }
+        self.prune_splits();
 
         if source_profile == target_profile {
             return Some(Vec::new());
@@ -921,7 +941,7 @@ impl State {
     }
 
     pub fn collect_freezers(&mut self, now: u64) -> Vec<Id> {
-        let visible = self.visible_tab();
+        let visible = self.visible_tabs();
         let after_ms = self.policy.freeze_after_secs * 1000;
         let mut ids: Vec<Id> = self.tabs.keys().copied().collect();
         ids.sort_unstable();
@@ -937,7 +957,7 @@ impl State {
                 && !t.always_awake
                 && !covers(keep_awake, &site_of(&t.url))
                 && !elsewhere.contains(&id)
-                && Some(id) != visible
+                && !visible.contains(&id)
                 && now.saturating_sub(t.last_used_ms()) >= after_ms
             {
                 t.frozen = true;
@@ -1032,7 +1052,7 @@ impl State {
     }
 
     pub fn collect_sleepers(&mut self, now: u64, pressure: Pressure) -> Vec<Id> {
-        let visible = self.visible_tab();
+        let visible = self.visible_tabs();
         let after_ms = match self.policy.sleep_after_secs {
             0 => u64::MAX,
             secs => secs.saturating_mul(1000),
@@ -1048,7 +1068,7 @@ impl State {
         };
         let fronts: HashSet<Id> = match pressure {
             Pressure::Critical => HashSet::new(),
-            _ => self.spaces.iter().filter_map(|s| s.active_tab).collect(),
+            _ => self.spaces.iter().flat_map(|s| self.visible_tabs_in(s.id)).collect(),
         };
         let agents: HashSet<Id> = self
             .agent_space
@@ -1061,7 +1081,7 @@ impl State {
             if t.live
                 && !t.page.editing
                 && !self.stays_awake(t)
-                && Some(id) != visible
+                && !visible.contains(&id)
                 && !self.shown_elsewhere.contains(&id)
                 && now.saturating_sub(t.last_used_ms()) >= AGENT_SLEEP_AFTER_MS
             {
@@ -1074,7 +1094,7 @@ impl State {
             .values()
             .filter(|t| {
                 t.live
-                    && Some(t.id) != visible
+                    && !visible.contains(&t.id)
                     && !self.shown_elsewhere.contains(&t.id)
                     && !fronts.contains(&t.id)
                     && !sleepers.contains(&t.id)
@@ -1110,14 +1130,14 @@ impl State {
             return Vec::new();
         }
         let count = ((used_mb - limit * 9 / 10) / 150).clamp(1, 6) as usize;
-        let visible = self.visible_tab();
-        let fronts: HashSet<Id> = self.spaces.iter().filter_map(|s| s.active_tab).collect();
+        let visible = self.visible_tabs();
+        let fronts: HashSet<Id> = self.spaces.iter().flat_map(|s| self.visible_tabs_in(s.id)).collect();
         let mut live: Vec<&Tab> = self
             .tabs
             .values()
             .filter(|t| {
                 t.live
-                    && Some(t.id) != visible
+                    && !visible.contains(&t.id)
                     && !self.shown_elsewhere.contains(&t.id)
                     && !t.audible
                     && !t.page.editing

@@ -9,6 +9,7 @@ pub mod import;
 pub mod model;
 pub mod page;
 pub mod passwords;
+pub mod split;
 
 use model::{Container, Id, Node, Pressure, State, Tab};
 use std::fs;
@@ -54,6 +55,7 @@ pub struct SpaceInfo {
     pub favorites: Vec<TabInfo>,
     pub pinned: Vec<PinnedRow>,
     pub today: Vec<TabInfo>,
+    pub splits: Vec<split::SplitInfo>,
     pub active_tab: Option<u64>,
     pub ephemeral: bool,
 }
@@ -329,6 +331,7 @@ fn load_state(dir: &Path) -> State {
     match serde_json::from_slice::<State>(&bytes) {
         Ok(mut s) if !s.spaces.is_empty() && !s.profiles.is_empty() => {
             s.policy.upgrade_first_defaults();
+            s.prune_splits();
             s
         }
         _ => {
@@ -499,6 +502,7 @@ impl BrowserCore {
                         .collect(),
                     pinned,
                     today: space.today.iter().filter_map(|id| s.tabs.get(id).map(|t| tab_info(s, t))).collect(),
+                    splits: s.space_splits(space.id),
                     active_tab: space.active_tab,
                     ephemeral: space.ephemeral,
                 }

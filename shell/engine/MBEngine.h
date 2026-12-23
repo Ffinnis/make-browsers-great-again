@@ -81,6 +81,7 @@ typedef void (^MBCredentialsHandler)(
                  context:(NSDictionary*)context;
 - (void)webView:(MBWebView*)view requestsNewWindowWithURL:(NSString*)url;
 - (void)webView:(MBWebView*)view requestsPrivateWindowWithURL:(NSString*)url;
+- (void)webView:(MBWebView*)view requestsSplitTabWithURL:(NSString*)url;
 - (BOOL)webView:(MBWebView*)view
        hostsTab:(MBWebView*)tab
             url:(NSString*)url

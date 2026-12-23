@@ -417,6 +417,7 @@ class CodecDelivery {
 
 enum MenuCommand {
   kOpenLinkInNewTab = MENU_ID_USER_FIRST,
+  kOpenLinkInSplitView,
   kOpenLinkInNewWindow,
   kOpenLinkInPrivateWindow,
   kSaveLink,
@@ -3560,6 +3561,7 @@ class WebClient : public BaseClient,
     };
     if (link) {
       add(kOpenLinkInNewTab, "Open Link in New Tab");
+      add(kOpenLinkInSplitView, "Open Link in Split View");
       add(kOpenLinkInNewWindow, "Open Link in New Window");
       add(kOpenLinkInPrivateWindow, "Open Link in Private Window");
       group();
@@ -3771,6 +3773,16 @@ class WebClient : public BaseClient,
     switch (command_id) {
       case kOpenLinkInNewTab:
         Open(browser, ToNS(params->GetLinkUrl()), CEF_WOD_NEW_BACKGROUND_TAB);
+        return true;
+      case kOpenLinkInSplitView:
+        if ([view.delegate
+                respondsToSelector:@selector(
+                                       webView:requestsSplitTabWithURL:)]) {
+          [view.delegate webView:view
+              requestsSplitTabWithURL:ToNS(params->GetLinkUrl())];
+        } else {
+          Open(browser, ToNS(params->GetLinkUrl()), CEF_WOD_NEW_FOREGROUND_TAB);
+        }
         return true;
       case kOpenLinkInNewWindow:
         Open(browser, ToNS(params->GetLinkUrl()), CEF_WOD_NEW_WINDOW);

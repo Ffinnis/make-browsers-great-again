@@ -1286,3 +1286,70 @@ fn closed_private_tabs_reopen_only_in_their_window() {
     assert!(s.reopen_last(None).is_none());
     assert_eq!(s.reopen_last(Some(private)), Some((private, vec![secret])));
 }
+
+#[test]
+fn splits_hold_up_to_three_panes_and_stay_awake_together() {
+    let mut state = State::new_default();
+    let sp = home(&state);
+    let first = state.open_tab(sp, "https://a.example/", true, 1).unwrap();
+    let second = state.open_tab(sp, "https://b.example/", false, 2).unwrap();
+    let third = state.open_tab(sp, "https://c.example/", false, 3).unwrap();
+    let fourth = state.open_tab(sp, "https://d.example/", false, 4).unwrap();
+    for id in [first, second, third, fourth] {
+        state.set_live(id, true, 0);
+    }
+
+    let split_id = state.split_tabs(sp, first, second, Some(0), 10).unwrap();
+    assert_eq!(state.visible_tabs(), vec![second, first]);
+    assert_eq!(state.visible_tab(), Some(second));
+
+    assert_eq!(state.split_tabs(sp, second, third, None, 11), Some(split_id));
+    assert_eq!(state.visible_tabs(), vec![second, first, third]);
+    assert_eq!(state.split_tabs(sp, first, fourth, None, 12), None);
+
+    assert!(state.swap_split_tabs(sp, second, third));
+    assert_eq!(state.visible_tabs(), vec![third, first, second]);
+
+    state.set_split_ratios(split_id, &[0.5, 0.3, 0.2]);
+    let ratios = &state.split_for_tab(sp, first).unwrap().ratios;
+    assert!((ratios[0] - 0.5).abs() < 0.01 && (ratios[2] - 0.2).abs() < 0.01);
+
+    let sleepers = state.collect_sleepers(10_000_000, Pressure::Critical);
+    assert_eq!(sleepers, vec![fourth]);
+    assert!(state.collect_freezers(10_000_000).is_empty());
+    assert_eq!(state.idle_today(sp, 1, 10_000_000), vec![fourth]);
+
+    let (removed, next) = state.close_tab(third, 20);
+    assert!(removed);
+    assert_eq!(next, Some(first));
+    assert_eq!(state.visible_tabs(), vec![first, second]);
+
+    assert!(state.unsplit_tab(sp, second));
+    assert!(state.split_for_tab(sp, first).is_none());
+    assert_eq!(state.visible_tabs(), vec![first]);
+}
+
+#[test]
+fn splits_persist_and_detach_on_move_or_unload() {
+    let dir = temp_dir("split-persist");
+    let core = BrowserCore::new(dir.clone());
+    let sp = core.snapshot().spaces[0].id;
+    let profile = core.snapshot().spaces[0].profile_id;
+    let other = core.create_space("Work".into(), "💼".into(), 0, profile);
+    let a = core.open_tab(sp, "https://a.example/".into(), true).unwrap();
+    let b = core.open_split_tab(sp, a, "https://b.example/".into(), None).unwrap();
+    let split = core.snapshot().spaces[0].splits[0].clone();
+    assert_eq!(split.tabs, vec![a, b]);
+    core.set_split_ratios(split.id, vec![0.35, 0.65]);
+    assert!(core.persist());
+
+    let reopened = BrowserCore::new(dir.clone());
+    let loaded = &reopened.snapshot().spaces[0].splits;
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].tabs, vec![a, b]);
+    assert!((loaded[0].ratios[0] - 0.35).abs() < 0.01);
+
+    let _ = reopened.move_item(b, DropTarget::Today { space_id: other }, 0);
+    assert!(reopened.snapshot().spaces[0].splits.is_empty());
+    let _ = fs::remove_dir_all(dir);
+}

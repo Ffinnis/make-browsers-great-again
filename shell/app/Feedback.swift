@@ -372,6 +372,7 @@ final class DropPreviewView: NSView {
     private let title = Label.make(size: 12, weight: .medium)
     private let hint = Label.make("Drop to open in a little window", size: 13, weight: .medium,
                                   color: .secondaryLabelColor)
+    private var splitSide: SplitDropSide?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -396,15 +397,30 @@ final class DropPreviewView: NSView {
     override var wantsUpdateLayer: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func configure(_ tab: TabInfo) {
+    func configure(_ tab: TabInfo, target: PageDropTarget? = nil) {
         icon.image = FaviconCache.shared.image(for: tab)
         bigIcon.image = icon.image
         title.stringValue = tab.displayTitle
-        needsLayout = true
+        let nextSide: SplitDropSide? = if case .split(_, let side) = target { side } else { nil }
+        let changed = nextSide != splitSide
+        splitSide = nextSide
+        hint.stringValue = splitSide == nil ? "Drop to open in a little window" : "Drop to open in Split View"
+        for dot in dots { dot.isHidden = splitSide != nil }
+        if changed, !isHidden, !Motion.reduced {
+            Motion.animate(Motion.quick) { layout() }
+        } else {
+            needsLayout = true
+        }
     }
 
     private var card: NSRect {
-        NSRect(x: bounds.midX - 150, y: bounds.midY - 180, width: 300, height: 360)
+        guard let splitSide else {
+            return NSRect(x: bounds.midX - 150, y: bounds.midY - 180, width: 300, height: 360)
+        }
+        let inset: CGFloat = 12
+        let width = max((bounds.width - inset * 3) / 2, 160)
+        let x = splitSide == .left ? inset : bounds.width - inset - width
+        return NSRect(x: x, y: inset, width: width, height: max(bounds.height - inset * 2, 160))
     }
 
     override func layout() {
@@ -417,8 +433,9 @@ final class DropPreviewView: NSView {
         page.frame = NSRect(x: 6, y: 32, width: card.width - 12, height: card.height - 38)
         for (i, dot) in dots.enumerated() { dot.frame = NSRect(x: 12 + CGFloat(i) * 14, y: 12, width: 8, height: 8) }
         CATransaction.commit()
-        icon.frame = NSRect(x: card.minX + 60, y: card.minY + 9, width: 13, height: 13)
-        title.frame = NSRect(x: card.minX + 79, y: card.minY + 8, width: card.width - 92, height: 15)
+        let iconX = card.minX + (splitSide == nil ? 60 : 12)
+        icon.frame = NSRect(x: iconX, y: card.minY + 9, width: 13, height: 13)
+        title.frame = NSRect(x: iconX + 19, y: card.minY + 8, width: max(card.width - (iconX - card.minX) - 32, 0), height: 15)
         bigIcon.frame = NSRect(x: card.midX - 17, y: card.midY - 20, width: 34, height: 34)
         hint.frame = NSRect(x: card.minX, y: card.midY + 22, width: card.width, height: 17)
     }

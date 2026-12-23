@@ -65,6 +65,7 @@ impl State {
         if self.active_space == id {
             self.active_space = self.lasting_space();
         }
+        self.prune_splits();
         Some(closed)
     }
 
@@ -96,6 +97,7 @@ impl State {
         if self.is_ephemeral_space(self.active_space) {
             kept.active_space = self.lasting_space();
         }
+        kept.prune_splits();
         Cow::Owned(kept)
     }
 }

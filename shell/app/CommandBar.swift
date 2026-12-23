@@ -48,7 +48,11 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         field.drawsBackground = false
         field.focusRingType = .none
         field.font = Theme.font(18)
-        field.placeholderString = mode == .newTab ? "Search, enter a URL or type a command…" : "Enter URL…"
+        field.placeholderString = switch mode {
+        case .newTab: "Search, enter a URL or type a command…"
+        case .editCurrent: "Enter URL…"
+        case .newSplit: "Open URL or pick a tab in Split View…"
+        }
         field.delegate = self
         field.cell?.isScrollable = true
         field.cell?.wraps = false
@@ -353,7 +357,7 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             store.submit(page.url, mode: mode)
         case .tab(let tab):
             store.commandBar = nil
-            store.select(tab.id)
+            if mode == .newSplit { store.splitTab(tab.id) } else { store.select(tab.id) }
         case .space(let space, _):
             store.commandBar = nil
             store.activateSpace(space.id)
@@ -671,7 +675,7 @@ struct CommandAction {
                 store.showToast(Toast(message: "History cleared", symbol: "clock.arrow.circlepath"))
             },
         ]
-        list += developerActions(for: store) + extensionActions(for: store)
+        list += developerActions(for: store) + extensionActions(for: store) + splitActions(for: store)
         if store.canReopen {
             list.append(Self(id: "reopen", title: "Reopen Closed Tab", symbol: "arrow.uturn.backward", shortcut: "⇧⌘T",
                              keywords: ["undo", "restore"]) { store.undoClose() })
