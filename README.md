@@ -84,7 +84,7 @@ How MBGA gets there, roughly in order of impact:
   memory.
 - **Tabs sleep.** A background tab idle for 2 hours, or beyond 24 loaded
   tabs, is unloaded and reloads when selected. When MBGA as a whole uses more
-  than 2.5 GB, the tabs used longest ago sleep until it's back under. Tabs in
+  than 4 GB, idle tabs used longest ago sleep until it's back under. Tabs in
   the Agents space sleep 5 minutes after an agent last used them. Tabs
   playing audio or using the camera, microphone or screen stay awake, and you
   can keep any tab or site awake from its menu. Settings ▸ General changes the

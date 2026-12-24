@@ -330,7 +330,7 @@ fn load_state(dir: &Path) -> State {
     };
     match serde_json::from_slice::<State>(&bytes) {
         Ok(mut s) if !s.spaces.is_empty() && !s.profiles.is_empty() => {
-            s.policy.upgrade_first_defaults();
+            s.upgrade_defaults();
             s.prune_splits();
             s
         }
@@ -722,12 +722,7 @@ impl BrowserCore {
     }
 
     pub fn set_shown_elsewhere(&self, id: u64, shown: bool) {
-        self.mutate(|s, _| {
-            s.shown_elsewhere.retain(|t| *t != id);
-            if shown {
-                s.shown_elsewhere.push(id);
-            }
-        });
+        self.mutate(|s, now| s.set_shown_elsewhere(id, shown, now));
     }
 
     pub fn select_default_tab(&self, space_id: u64) -> Option<u64> {
@@ -888,7 +883,7 @@ impl BrowserCore {
     }
 
     pub fn set_audible(&self, id: u64, audible: bool) {
-        self.mutate(|s, _| s.set_audible(id, audible));
+        self.mutate(|s, now| s.set_audible(id, audible, now));
     }
 
     pub fn set_keep_awake(&self, url: String, keep: bool) {

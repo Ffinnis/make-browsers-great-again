@@ -117,7 +117,7 @@ impl State {
                 return None;
             }
             let split_id = self.splits[pos].id;
-            self.unsplit_tab(space_id, incoming_id);
+            self.unsplit_tab(space_id, incoming_id, now);
             let pos = self.splits.iter().position(|s| s.id == split_id)?;
             let len = self.splits[pos].tabs.len();
             let index = insert_index.unwrap_or(len).min(len);
@@ -127,7 +127,7 @@ impl State {
             return Some(split_id);
         }
 
-        self.unsplit_tab(space_id, incoming_id);
+        self.unsplit_tab(space_id, incoming_id, now);
         let tabs = if insert_index == Some(0) { vec![incoming_id, anchor_id] } else { vec![anchor_id, incoming_id] };
         let id = self.alloc();
         self.splits.push(Split { id, space_id, tabs, ratios: vec![0.5, 0.5] });
@@ -154,13 +154,17 @@ impl State {
         Some(tab_id)
     }
 
-    pub fn unsplit_tab(&mut self, space_id: Id, tab_id: Id) -> bool {
+    pub fn unsplit_tab(&mut self, space_id: Id, tab_id: Id, now: u64) -> bool {
         let Some(pos) = self.splits.iter().position(|s| s.space_id == space_id && s.tabs.contains(&tab_id)) else {
             return false;
         };
+        let visible = self.visible_tabs_in(space_id).contains(&tab_id);
         let Some(index) = self.splits[pos].tabs.iter().position(|t| *t == tab_id) else {
             return false;
         };
+        if visible {
+            self.note_use(tab_id, now);
+        }
         self.splits[pos].tabs.remove(index);
         if index < self.splits[pos].ratios.len() {
             self.splits[pos].ratios.remove(index);
@@ -174,10 +178,10 @@ impl State {
         true
     }
 
-    pub fn unsplit_all_for_tab(&mut self, tab_id: Id) {
+    pub fn unsplit_all_for_tab(&mut self, tab_id: Id, now: u64) {
         let spaces: Vec<Id> = self.splits.iter().filter(|s| s.tabs.contains(&tab_id)).map(|s| s.space_id).collect();
         for space_id in spaces {
-            self.unsplit_tab(space_id, tab_id);
+            self.unsplit_tab(space_id, tab_id, now);
         }
     }
 
@@ -272,7 +276,7 @@ impl BrowserCore {
     }
 
     pub fn unsplit_tab(&self, space_id: u64, tab_id: u64) -> bool {
-        self.mutate(|s, _| s.unsplit_tab(space_id, tab_id))
+        self.mutate(|s, now| s.unsplit_tab(space_id, tab_id, now))
     }
 
     pub fn swap_split_tabs(&self, space_id: u64, first: u64, second: u64) -> bool {

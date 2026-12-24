@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 pub type Id = u64;
 
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Profile {
@@ -100,7 +100,7 @@ impl Default for Policy {
             freeze_after_secs: 5 * 60,
             strict_site_isolation: false,
             archive_after_hours: 0,
-            memory_limit_mb: 2500,
+            memory_limit_mb: 4000,
         }
     }
 }
@@ -144,7 +144,9 @@ pub const MAX_CLOSED: usize = 25;
 
 pub const AGENT_SLEEP_AFTER_MS: u64 = 5 * 60 * 1000;
 
-pub const LIMIT_SETTLE_MS: u64 = 45 * 1000;
+pub const LIMIT_SETTLE_MS: u64 = 60 * 1000;
+
+pub const LIMIT_MIN_IDLE_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pressure {
@@ -513,7 +515,7 @@ impl State {
                     t.url = home;
                 }
             }
-            self.unsplit_all_for_tab(id);
+            self.unsplit_all_for_tab(id, now);
             false
         };
         let mut next_visible = None;
@@ -737,7 +739,7 @@ impl State {
         let container = self.locate(id)?;
         let active = self.space(self.active_space).is_some_and(|s| s.active_tab == Some(id));
         let next = if active { self.next_after_close(id, container, now) } else { None };
-        self.unsplit_all_for_tab(id);
+        self.unsplit_all_for_tab(id, now);
         if !active {
             return None;
         }
@@ -964,7 +966,30 @@ impl State {
                 frozen.push(id);
             }
         }
+        if !frozen.is_empty() {
+            self.limit_slept_ms = now;
+        }
         frozen
+    }
+
+    pub fn upgrade_defaults(&mut self) {
+        self.policy.upgrade_first_defaults();
+        if self.version < 2 {
+            if self.policy.memory_limit_mb == 2500 {
+                self.policy.memory_limit_mb = Policy::default().memory_limit_mb;
+            }
+            self.version = STATE_VERSION;
+        }
+    }
+
+    pub fn set_shown_elsewhere(&mut self, id: Id, shown: bool, now: u64) {
+        let was_shown = self.shown_elsewhere.contains(&id);
+        self.shown_elsewhere.retain(|t| *t != id);
+        if shown {
+            self.shown_elsewhere.push(id);
+        } else if was_shown {
+            self.note_use(id, now);
+        }
     }
 
     pub fn thaw(&mut self, id: Id) -> bool {
@@ -983,8 +1008,11 @@ impl State {
         }
     }
 
-    pub fn set_audible(&mut self, id: Id, audible: bool) {
+    pub fn set_audible(&mut self, id: Id, audible: bool, now: u64) {
         if let Some(t) = self.tabs.get_mut(&id) {
+            if t.audible && !audible {
+                t.used_ms = now;
+            }
             t.audible = audible;
         }
     }
@@ -1129,7 +1157,7 @@ impl State {
         if limit == 0 || used_mb <= limit || now.saturating_sub(self.limit_slept_ms) < LIMIT_SETTLE_MS {
             return Vec::new();
         }
-        let count = ((used_mb - limit * 9 / 10) / 150).clamp(1, 6) as usize;
+        let count = ((used_mb - limit) / 250).clamp(1, 3) as usize;
         let visible = self.visible_tabs();
         let fronts: HashSet<Id> = self.spaces.iter().flat_map(|s| self.visible_tabs_in(s.id)).collect();
         let mut live: Vec<&Tab> = self
@@ -1142,6 +1170,7 @@ impl State {
                     && !t.audible
                     && !t.page.editing
                     && !self.stays_awake(t)
+                    && now.saturating_sub(t.last_used_ms()) >= LIMIT_MIN_IDLE_MS
             })
             .collect();
         live.sort_by_key(|t| (fronts.contains(&t.id), t.last_used_ms(), t.id));

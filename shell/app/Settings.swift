@@ -670,7 +670,8 @@ private final class SettingsPaneController: NSViewController {
 private extension SettingsPaneController {
     func memoryRows() -> [[NSView]] {
         let limits: [(String, UInt32)] = [
-            ("1.5 GB", 1500), ("2 GB", 2000), ("2.5 GB", 2500), ("3 GB", 3000), ("4 GB", 4000), ("6 GB", 6000), ("No Limit", 0),
+            ("1.5 GB", 1500), ("2 GB", 2000), ("2.5 GB", 2500), ("3 GB", 3000), ("4 GB", 4000),
+            ("6 GB", 6000), ("8 GB", 8000), ("No Limit", 0),
         ]
         let limit = popUp(limits.map(\.0)) { [store] i in
             if i < limits.count { store.setMemoryLimit(limits[i].1) }
@@ -678,8 +679,8 @@ private extension SettingsPaneController {
         refreshers.append { [store] in
             Self.select(limit, store.memoryLimitMB, in: limits) { String(format: "%.1f GB", Double($0) / 1000) }
         }
-        let about = "When MBGA uses more memory than this, the tabs you used longest ago go to sleep until it's back under. "
-            + "The tab you're on, tabs playing sound, tabs with unsent form input and tabs kept awake stay loaded."
+        let about = "When MBGA uses more memory than this, idle tabs you used longest ago go to sleep until it's back under. "
+            + "Recently used tabs, the tab you're on, tabs playing sound, tabs with unsent form input and tabs kept awake stay loaded."
         return [[label("Memory limit:"), limit], [NSGridCell.emptyContentView, caption(about)]]
     }
 }

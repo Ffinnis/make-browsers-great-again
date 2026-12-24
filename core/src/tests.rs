@@ -124,7 +124,7 @@ fn sleeps_idle_and_excess_tabs_but_never_visible_or_audible() {
         s.set_live(id, true, 0);
         ids.push(id);
     }
-    s.set_audible(ids[0], true);
+    s.set_audible(ids[0], true, 0);
     let sleepers = s.collect_sleepers(2_000, Pressure::Normal);
     assert_eq!(sleepers, vec![ids[1], ids[2]]);
     let sleepers = s.collect_sleepers(1_000 + 61_000 + 10, Pressure::Normal);
@@ -402,7 +402,7 @@ fn freezes_idle_hidden_tabs_unless_they_play_or_notify() {
     for id in [pinned, mail, favorite, old, audible, visible] {
         s.set_live(id, true, 0);
     }
-    s.set_audible(audible, true);
+    s.set_audible(audible, true, 0);
     s.set_notifies_or_calls(mail, true);
     assert!(s.collect_freezers(30_000).is_empty());
     assert_eq!(s.collect_freezers(70_000), vec![pinned, favorite, old]);
@@ -433,7 +433,7 @@ fn agent_tabs_sleep_after_a_few_idle_minutes_even_when_playing() {
     for id in [stream, busy, kept, site, draft, front, mine] {
         s.set_live(id, true, 0);
     }
-    s.set_audible(stream, true);
+    s.set_audible(stream, true, 0);
     s.set_always_awake(kept, true);
     s.set_keep_awake("https://call.example/", true);
     s.tabs.get_mut(&draft).unwrap().page.editing = true;
@@ -454,31 +454,38 @@ fn over_the_memory_limit_sleeps_least_recently_used_tabs_first() {
     let playing = s.open_tab(sp, "https://music.example", false, 20).unwrap();
     let draft = s.open_tab(sp, "https://draft.example", false, 30).unwrap();
     let newer = s.open_tab(sp, "https://newer.example", false, 40).unwrap();
-    let visible = s.open_tab(sp, "https://visible.example", true, 50).unwrap();
-    for id in [work_front, oldest, playing, draft, newer, visible] {
+    let fresh = s.open_tab(sp, "https://fresh.example", false, model::LIMIT_MIN_IDLE_MS).unwrap();
+    let visible = s.open_tab(sp, "https://visible.example", true, model::LIMIT_MIN_IDLE_MS + 10).unwrap();
+    for id in [work_front, oldest, playing, draft, newer, fresh, visible] {
         s.set_live(id, true, 0);
     }
-    s.set_audible(playing, true);
+    s.set_audible(playing, true, 0);
     s.tabs.get_mut(&draft).unwrap().page.editing = true;
     s.policy.memory_limit_mb = 2000;
-    let start = 100_000;
+    let start = model::LIMIT_MIN_IDLE_MS + 100_000;
     assert!(s.collect_over_limit(2000, start).is_empty(), "at the limit");
     assert_eq!(s.collect_over_limit(2001, start), vec![oldest]);
-    assert!(s.collect_over_limit(5000, start + 44_000).is_empty(), "memory is still coming back");
-    assert_eq!(s.collect_over_limit(5000, start + 45_000), vec![newer, work_front]);
-    assert!(s.collect_over_limit(5000, start + 90_000).is_empty());
+    assert!(
+        s.collect_over_limit(5000, start + model::LIMIT_SETTLE_MS - 1_000).is_empty(),
+        "memory is still coming back"
+    );
+    assert_eq!(s.collect_over_limit(5000, start + model::LIMIT_SETTLE_MS), vec![newer, work_front]);
+    assert!(s.tabs[&fresh].live, "recently used tab stays awake");
+    assert!(s.collect_over_limit(5000, start + 2 * model::LIMIT_SETTLE_MS).is_empty());
     assert!(s.tabs[&visible].live && s.tabs[&playing].live && s.tabs[&draft].live);
     s.policy.memory_limit_mb = 0;
     s.set_live(oldest, true, 0);
-    assert!(s.collect_over_limit(50_000, start + 200_000).is_empty(), "limit off");
+    assert!(s.collect_over_limit(50_000, start + model::LIMIT_MIN_IDLE_MS + 200_000).is_empty(), "limit off");
     s.policy.memory_limit_mb = 2000;
     s.policy.max_live_tabs = 1;
     s.set_live(newer, true, 0);
-    assert!(!s.collect_sleepers(start + 300_000, Pressure::Normal).is_empty());
-    assert!(
-        s.collect_over_limit(50_000, start + 300_000).is_empty(),
-        "the sleep that just ran is still freeing memory"
-    );
+    let after_sleep = start + model::LIMIT_MIN_IDLE_MS + 300_000;
+    assert!(!s.collect_sleepers(after_sleep, Pressure::Normal).is_empty());
+    assert!(s.collect_over_limit(50_000, after_sleep).is_empty(), "the sleep that just ran is still freeing memory");
+    s.set_live(oldest, true, 0);
+    let after_freeze = after_sleep + model::LIMIT_SETTLE_MS + 10_000;
+    assert!(!s.collect_freezers(after_freeze).is_empty());
+    assert!(s.collect_over_limit(50_000, after_freeze).is_empty(), "freezing just purged memory");
 }
 
 #[test]
@@ -488,7 +495,55 @@ fn old_state_files_get_default_policy_fields() {
     assert_eq!(p.sleep_after_secs, 30);
     assert_eq!(p.freeze_after_secs, model::Policy::default().freeze_after_secs);
     assert!(!p.strict_site_isolation);
-    assert_eq!(p.memory_limit_mb, 2500);
+    assert_eq!(p.memory_limit_mb, 4000);
+}
+
+#[test]
+fn v1_states_upgrade_the_old_memory_limit_default_once() {
+    let mut legacy = State::new_default();
+    legacy.version = 1;
+    legacy.policy.memory_limit_mb = 2500;
+    legacy.upgrade_defaults();
+    assert_eq!(legacy.version, model::STATE_VERSION);
+    assert_eq!(legacy.policy.memory_limit_mb, 4000);
+
+    let mut custom = State::new_default();
+    custom.version = 1;
+    custom.policy.memory_limit_mb = 2000;
+    custom.upgrade_defaults();
+    assert_eq!(custom.version, model::STATE_VERSION);
+    assert_eq!(custom.policy.memory_limit_mb, 2000);
+
+    let mut chosen_after = State::new_default();
+    chosen_after.policy.memory_limit_mb = 2500;
+    chosen_after.upgrade_defaults();
+    assert_eq!(chosen_after.policy.memory_limit_mb, 2500);
+}
+
+#[test]
+fn pausing_audio_closing_little_window_and_unsplitting_refresh_recency() {
+    let mut s = State::new_default();
+    let sp = home(&s);
+    s.policy.sleep_after_secs = 60;
+    let music = s.open_tab(sp, "https://music.example", false, 0).unwrap();
+    let little = s.open_tab(sp, "https://little.example", false, 0).unwrap();
+    let anchor = s.open_tab(sp, "https://anchor.example", true, 0).unwrap();
+    let pane = s.open_tab(sp, "https://pane.example", false, 0).unwrap();
+    s.split_tabs(sp, anchor, pane, None, 0).unwrap();
+    s.activate_tab(sp, anchor, 0);
+    for id in [music, little, anchor, pane] {
+        s.set_live(id, true, 0);
+    }
+    s.set_audible(music, true, 0);
+    s.set_shown_elsewhere(little, true, 0);
+
+    let later = 10 * 60 * 1000;
+    s.set_audible(music, false, later);
+    s.set_shown_elsewhere(little, false, later);
+    assert!(s.unsplit_tab(sp, pane, later));
+
+    assert!(s.collect_sleepers(later + 30_000, Pressure::Normal).is_empty());
+    assert!(s.collect_over_limit(50_000, later + 30_000).is_empty());
 }
 
 #[test]
@@ -1324,7 +1379,7 @@ fn splits_hold_up_to_three_panes_and_stay_awake_together() {
     assert_eq!(next, Some(first));
     assert_eq!(state.visible_tabs(), vec![first, second]);
 
-    assert!(state.unsplit_tab(sp, second));
+    assert!(state.unsplit_tab(sp, second, 22));
     assert!(state.split_for_tab(sp, first).is_none());
     assert_eq!(state.visible_tabs(), vec![first]);
 
