@@ -137,6 +137,7 @@ final class MiniPlayerView: HoverView {
     private let title = Label.make(size: 12, weight: .medium)
     private let equalizer = EqualizerView()
     private let subtitle = Label.make(size: 11, color: .secondaryLabelColor)
+    private let pip = NSButton()
     private let playPause = NSButton()
     private let hide = NSButton()
     private var media: (tab: TabInfo, space: SpaceInfo)?
@@ -148,10 +149,14 @@ final class MiniPlayerView: HoverView {
         layer?.addSublayer(fill)
         icon.imageScaling = .scaleProportionallyUpOrDown
         equalizer.alphaValue = 0.55
-        for button in [playPause, hide] {
+        for button in [pip, playPause, hide] {
             button.isBordered = false
             button.bezelStyle = .regularSquare
             button.contentTintColor = .labelColor
+        }
+        pip.onAction { [weak self] in
+            guard let self, let media else { return }
+            store.togglePictureInPicture(media.tab.id)
         }
         playPause.onAction { [weak self] in
             guard let self, let media else { return }
@@ -160,7 +165,7 @@ final class MiniPlayerView: HoverView {
         hide.image = .symbol("xmark", size: 9, weight: .bold)
         hide.toolTip = "Hide"
         hide.onAction { store.dismissMedia() }
-        for view in [icon, title, equalizer, subtitle, playPause, hide] as [NSView] { addSubview(view) }
+        for view in [icon, title, equalizer, subtitle, pip, playPause, hide] as [NSView] { addSubview(view) }
     }
 
     @available(*, unavailable)
@@ -190,9 +195,13 @@ final class MiniPlayerView: HoverView {
             swap.duration = Motion.quick.duration
             layer.add(swap, forKey: "swap")
         }
+        let inPiP = store.isInPictureInPicture(media.tab.id)
+        pip.image = .symbol(inPiP ? "pip.exit" : "pip.enter", size: 12, weight: .regular)
+        pip.contentTintColor = inPiP ? .controlAccentColor : .labelColor
+        pip.toolTip = inPiP ? "Exit Picture in Picture" : "Picture in Picture"
         playPause.image = .symbol(paused ? "play.fill" : "pause.fill", size: 12, weight: .regular)
         playPause.toolTip = paused ? "Play" : "Pause"
-        equalizer.playing = !paused
+        equalizer.playing = !paused && !media.tab.muted
         updateHide(animated: sameTab)
     }
 
@@ -221,8 +230,9 @@ final class MiniPlayerView: HoverView {
         let trailing: CGFloat = paused && hovering ? 24 : 6
         hide.frame = NSRect(x: bounds.width - 24, y: bounds.midY - 13, width: 18, height: 26)
         playPause.frame = NSRect(x: bounds.width - trailing - 26, y: bounds.midY - 13, width: 26, height: 26)
+        pip.frame = NSRect(x: playPause.frame.minX - 24, y: bounds.midY - 13, width: 24, height: 26)
         let textX: CGFloat = 40
-        let textWidth = max(playPause.frame.minX - textX - 6, 0)
+        let textWidth = max(pip.frame.minX - textX - 4, 0)
         let titleWidth = min(title.textWidth, textWidth - 17)
         title.frame = NSRect(x: textX, y: 7, width: max(titleWidth, 0), height: 15)
         equalizer.frame = NSRect(x: textX + max(titleWidth, 0) + 6, y: 9, width: 11, height: 10)

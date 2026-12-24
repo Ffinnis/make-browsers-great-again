@@ -39,6 +39,11 @@ enum Menus {
         if store.isInSplit(tab.id, in: space) {
             menu.add("Separate from Split View") { store.unsplitTab(tab.id) }
         }
+        if tab.live || store.isInPictureInPicture(tab.id) {
+            menu.add(store.isInPictureInPicture(tab.id) ? "Exit Picture in Picture" : "Picture in Picture") {
+                store.togglePictureInPicture(tab.id)
+            }
+        }
         menu.add(store.isInLittleWindow(tab.id) ? "Show Little Window" : "Open in Little Window") {
             store.openInLittleWindow(tab.id)
         }

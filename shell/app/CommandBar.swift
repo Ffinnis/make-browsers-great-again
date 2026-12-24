@@ -676,7 +676,7 @@ struct CommandAction {
                 store.showToast(Toast(message: "History cleared", symbol: "clock.arrow.circlepath"))
             },
         ]
-        list += developerActions(for: store) + extensionActions(for: store) + splitActions(for: store)
+        list += developerActions(for: store) + extensionActions(for: store) + splitActions(for: store) + pipActions(for: store)
         if store.canReopen {
             list.append(Self(id: "reopen", title: "Reopen Closed Tab", symbol: "arrow.uturn.backward", shortcut: "⇧⌘T",
                              keywords: ["undo", "restore"]) { store.undoClose() })

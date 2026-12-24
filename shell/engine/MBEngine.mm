@@ -62,6 +62,8 @@
 - (void)engineWillCloseBrowser;
 - (void)engineDidCloseBrowser;
 - (void)engineSetMediaPlaying:(BOOL)playing;
+- (void)engineSetVideoPiP:(BOOL)active backToTab:(BOOL)backToTab;
+- (void)engineDidRequestFocus;
 - (void)engineSetThemeColor:(NSString*)color;
 - (void)engineSetCapturing:(BOOL)capturing;
 - (void)engineSetBlockedCount:(NSUInteger)count;
@@ -144,6 +146,7 @@ const char* RequestKind(cef_resource_type_t type) {
 }
 
 constexpr char kMediaProbePrefix[] = "__mbga_media:";
+constexpr char kPiPPrefix[] = "__mbga_pip:";
 constexpr char kPageReportPrefix[] = "__mbga_page:";
 constexpr char kThemePrefix[] = "__mbga_theme:";
 constexpr char kThemeColorScript[] =
@@ -158,6 +161,8 @@ constexpr char kMediaProbeScript[] =
     "document.querySelectorAll('video,audio').forEach(function(m){"
     "if(!m.paused&&!m.muted&&m.volume>0&&m.readyState>2)p=true;});"
     "if(document.pictureInPictureElement)p=true;"
+    "if(window.documentPictureInPicture&&window.documentPictureInPicture."
+    "window)p=true;"
     "var d=false;document.querySelectorAll('input,textarea').forEach("
     "function(e){if(e.type==='checkbox'||e.type==='radio'){"
     "if(e.checked!==e.defaultChecked)d=true;}else if(['hidden','submit',"
@@ -167,6 +172,84 @@ constexpr char kMediaProbeScript[] =
     "if(a&&a.isContentEditable&&a.textContent.trim())d=true;"
     "console.debug('__mbga_page:'+Math.round(scrollY)+':'+(d?1:0));"
     "console.debug('__mbga_media:'+(p?1:0));}catch(e){}})();";
+
+constexpr char kPiPObserverScript[] =
+    "(function(){if(window.__mbgaPip)return;window.__mbgaPip=1;"
+    "document.addEventListener('enterpictureinpicture',function(){"
+    "console.debug('__mbga_pip:1');},true);"
+    "document.addEventListener('leavepictureinpicture',function(e){"
+    "var v=e&&e.target;var a=!!(v&&!v.paused&&!v.ended);"
+    "setTimeout(function(){var p=!!(v&&!v.paused&&!v.ended);"
+    "console.debug('__mbga_pip:'+(document.pictureInPictureElement?'1':"
+    "('0:'+(a&&p?'back':'close'))));},0);},true);})();";
+
+constexpr char kExitPiPScript[] =
+    "(function(){try{var q=[document];while(q.length){var d=q.shift();"
+    "if(d.pictureInPictureElement)d.exitPictureInPicture().catch(function(){});"
+    "var fs=d.querySelectorAll('iframe');for(var i=0;i<fs.length;i++){"
+    "try{if(fs[i].contentDocument)q.push(fs[i].contentDocument);}catch(e){}}}"
+    "}catch(e){}})();";
+
+constexpr char kTogglePiPScript[] =
+    "(async()=>{try{const docs=[];const walk=d=>{if(!d||docs.includes(d))"
+    "return;docs.push(d);const visit=r=>{for(const el of "
+    "r.querySelectorAll('*')){if(el.shadowRoot)visit(el.shadowRoot);"
+    "if(el.tagName==='IFRAME'){try{if(el.contentDocument)"
+    "walk(el.contentDocument);}catch(e){}}}};visit(d);};walk(document);"
+    "for(const d of docs){if(d.pictureInPictureElement){"
+    "await d.exitPictureInPicture();return 'exited';}}"
+    "const videos=[];const collect=r=>{for(const el of "
+    "r.querySelectorAll('video'))videos.push(el);for(const el of "
+    "r.querySelectorAll('*')){if(el.shadowRoot)collect(el.shadowRoot);}};"
+    "for(const d of docs)collect(d);let best=null,bestScore=-1;"
+    "for(const v of videos){if(v.disablePictureInPicture||v.readyState<1||"
+    "!v.videoWidth||!v.videoHeight)continue;const r=v.getBoundingClientRect();"
+    "const area=Math.max(0,r.width)*Math.max(0,r.height);"
+    "const playing=!v.paused&&!v.ended;const audible=!v.muted&&v.volume>0;"
+    "const score=(playing?1e9:0)+(audible?1e8:0)+(area>0?Math.min(area,1e7):"
+    "Math.min(v.videoWidth*v.videoHeight,1e6));if(score>bestScore){"
+    "bestScore=score;best=v;}}if(!best)return 'none';"
+    "if(best.getRootNode()!==best.ownerDocument&&!best.__mbgaPip){"
+    "best.__mbgaPip=1;best.addEventListener('enterpictureinpicture',()=>"
+    "console.debug('__mbga_pip:1'));best.addEventListener("
+    "'leavepictureinpicture',()=>{const a=!best.paused&&!best.ended;"
+    "setTimeout(()=>{const p=!best.paused&&!best.ended;"
+    "console.debug('__mbga_pip:'+(best.ownerDocument.pictureInPictureElement?"
+    "'1':('0:'+(a&&p?'back':'close'))));},0);});}"
+    "await best.requestPictureInPicture();return 'entered';}catch(e){"
+    "return 'none';}})()";
+
+constexpr char kAutoPiPScript[] =
+    "(async()=>{try{if(window.documentPictureInPicture&&"
+    "window.documentPictureInPicture.window)return 'already';"
+    "const docs=[];const walk=d=>{if(!d||docs.includes(d))return;docs.push(d);"
+    "const visit=r=>{for(const el of r.querySelectorAll('*')){"
+    "if(el.shadowRoot)visit(el.shadowRoot);if(el.tagName==='IFRAME'){"
+    "try{if(el.contentDocument)walk(el.contentDocument);}catch(e){}}}};"
+    "visit(d);};walk(document);for(const d of docs){"
+    "if(d.pictureInPictureElement)return 'already';}"
+    "const videos=[];const collect=r=>{for(const el of "
+    "r.querySelectorAll('video'))videos.push(el);for(const el of "
+    "r.querySelectorAll('*')){if(el.shadowRoot)collect(el.shadowRoot);}};"
+    "for(const d of docs)collect(d);let best=null,bestArea=0;"
+    "for(const v of videos){if(v.disablePictureInPicture||v.paused||v.ended||"
+    "v.readyState<2||v.muted||v.volume<=0||v.videoWidth<160||v.videoHeight<90)"
+    "continue;if(v.loop&&isFinite(v.duration)&&v.duration<=10)continue;"
+    "const win=v.ownerDocument.defaultView;const "
+    "cs=win&&win.getComputedStyle(v);"
+    "if(cs&&(cs.display==='none'||cs.visibility==='hidden'))continue;"
+    "const r=v.getBoundingClientRect();if(r.width<100||r.height<60)continue;"
+    "const area=r.width*r.height;if(area>bestArea){bestArea=area;best=v;}}"
+    "if(!best)return 'none';"
+    "if(best.getRootNode()!==best.ownerDocument&&!best.__mbgaPip){"
+    "best.__mbgaPip=1;best.addEventListener('enterpictureinpicture',()=>"
+    "console.debug('__mbga_pip:1'));best.addEventListener("
+    "'leavepictureinpicture',()=>{const a=!best.paused&&!best.ended;"
+    "setTimeout(()=>{const p=!best.paused&&!best.ended;"
+    "console.debug('__mbga_pip:'+(best.ownerDocument.pictureInPictureElement?"
+    "'1':('0:'+(a&&p?'back':'close'))));},0);});}"
+    "await best.requestPictureInPicture();return 'entered';}catch(e){"
+    "return 'none';}})()";
 
 constexpr char kPauseMediaScript[] =
     "(function(){document.querySelectorAll('video,audio').forEach(function(m){"
@@ -2053,6 +2136,7 @@ NSString* CleanLink(const CefString& link) {
 
 class WebClient : public BaseClient,
                   public CefLifeSpanHandler,
+                  public CefFocusHandler,
                   public CefDisplayHandler,
                   public CefLoadHandler,
                   public CefRequestHandler,
@@ -2072,6 +2156,7 @@ class WebClient : public BaseClient,
   void CancelDeferredLoad() { deferred_url_.clear(); }
 
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
@@ -2081,6 +2166,17 @@ class WebClient : public BaseClient,
   CefRefPtr<CefDragHandler> GetDragHandler() override { return this; }
   CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
+
+  bool OnSetFocus(CefRefPtr<CefBrowser> browser, FocusSource source) override {
+    if (source == FOCUS_SOURCE_SYSTEM) {
+      [view_ engineDidRequestFocus];
+    }
+    return false;
+  }
+
+  void OnGotFocus(CefRefPtr<CefBrowser> browser) override {
+    [view_ engineDidRequestFocus];
+  }
 
   bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser> browser,
                             const CefString& message_text,
@@ -2142,6 +2238,35 @@ class WebClient : public BaseClient,
         target_disposition == CEF_WOD_OFF_THE_RECORD) {
       Open(browser, ToNS(target_url), target_disposition);
       return true;
+    }
+    if (target_disposition == CEF_WOD_NEW_PICTURE_IN_PICTURE) {
+      windowInfo.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+      ReleasePopupWait(browser);
+      MBWebView* view = view_;
+      if ([view.delegate
+              respondsToSelector:@selector(
+                                     webView:hostsPictureInPicture:size:)]) {
+        MBWebView* pip = [[MBWebView alloc] initPopupWithTabID:0];
+        CGFloat width = popupFeatures.width > 0 ? popupFeatures.width
+                                                : windowInfo.bounds.width;
+        CGFloat height = popupFeatures.height > 0 ? popupFeatures.height
+                                                  : windowInfo.bounds.height;
+        NSSize size = NSMakeSize(width, height);
+        if ([view.delegate webView:view hostsPictureInPicture:pip size:size]) {
+          NSSize frame = pip.bounds.size;
+          windowInfo.SetAsChild((__bridge CefWindowHandle)pip,
+                                CefRect(0, 0, frame.width, frame.height));
+          client = [pip engineClient];
+          std::erase_if(pending_popups_, [](const auto& entry) {
+            return !entry.second || entry.second.browserIdentifier != 0;
+          });
+          pending_popups_[popup_id] = pip;
+          return false;
+        }
+        [pip enginePopupAborted];
+      }
+      client = AuxiliaryClient::Popups();
+      return false;
     }
     if (BlocksPopups(browser, user_gesture)) {
       return true;
@@ -2412,6 +2537,13 @@ class WebClient : public BaseClient,
       ReportPage(text.substr(sizeof(kPageReportPrefix) - 1));
       return true;
     }
+    if (text.rfind(kPiPPrefix, 0) == 0) {
+      std::string state = text.substr(sizeof(kPiPPrefix) - 1);
+      bool active = !state.empty() && state[0] == '1';
+      bool back = state == "0:back";
+      [view_ engineSetVideoPiP:active backToTab:back];
+      return true;
+    }
     if (text.rfind(kMediaProbePrefix, 0) != 0) {
       CountConsoleMessage(level);
       NSInteger severity = level >= LOGSEVERITY_ERROR     ? 3
@@ -2514,6 +2646,7 @@ class WebClient : public BaseClient,
                    CefRefPtr<CefFrame> frame,
                    TransitionType transition_type) override {
     if (!frame->IsMain()) {
+      frame->ExecuteJavaScript(kPiPObserverScript, "", 0);
       std::string url = frame->GetURL().ToString();
       if (!g_form_script.empty() &&
           (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0)) {
@@ -2523,6 +2656,8 @@ class WebClient : public BaseClient,
       }
       return;
     }
+    [view_ engineSetVideoPiP:NO backToTab:NO];
+    frame->ExecuteJavaScript(kPiPObserverScript, "", 0);
     frame_tokens_.clear();
     blocked_ = 0;
     [view_ engineSetBlockedCount:0];
@@ -3626,22 +3761,19 @@ class WebClient : public BaseClient,
     if (at > 0) {
       model->InsertSeparatorAt(at++);
     }
-    if (params->GetFrameUrl() == params->GetPageUrl()) {
-      model->InsertCheckItemAt(at++, kLoopMedia, "Loop");
-      model->SetChecked(kLoopMedia, (state & CM_MEDIAFLAG_LOOP) != 0);
-      model->SetEnabled(kLoopMedia, (state & CM_MEDIAFLAG_CAN_LOOP) != 0);
-      model->InsertCheckItemAt(at++, kShowMediaControls, "Show Controls");
-      model->SetChecked(kShowMediaControls,
-                        (state & CM_MEDIAFLAG_CONTROLS) != 0);
-      model->SetEnabled(kShowMediaControls,
-                        (state & CM_MEDIAFLAG_CAN_TOGGLE_CONTROLS) != 0);
-      if (video) {
-        model->InsertCheckItemAt(at++, kPictureInPicture, "Picture in Picture");
-        model->SetChecked(kPictureInPicture,
-                          (state & CM_MEDIAFLAG_PICTURE_IN_PICTURE) != 0);
-        model->SetEnabled(kPictureInPicture,
-                          (state & CM_MEDIAFLAG_CAN_PICTURE_IN_PICTURE) != 0);
-      }
+    model->InsertCheckItemAt(at++, kLoopMedia, "Loop");
+    model->SetChecked(kLoopMedia, (state & CM_MEDIAFLAG_LOOP) != 0);
+    model->SetEnabled(kLoopMedia, (state & CM_MEDIAFLAG_CAN_LOOP) != 0);
+    model->InsertCheckItemAt(at++, kShowMediaControls, "Show Controls");
+    model->SetChecked(kShowMediaControls, (state & CM_MEDIAFLAG_CONTROLS) != 0);
+    model->SetEnabled(kShowMediaControls,
+                      (state & CM_MEDIAFLAG_CAN_TOGGLE_CONTROLS) != 0);
+    if (video) {
+      model->InsertCheckItemAt(at++, kPictureInPicture, "Picture in Picture");
+      model->SetChecked(kPictureInPicture,
+                        (state & CM_MEDIAFLAG_PICTURE_IN_PICTURE) != 0);
+      model->SetEnabled(kPictureInPicture,
+                        (state & CM_MEDIAFLAG_CAN_PICTURE_IN_PICTURE) != 0);
     }
     if (streamed || params->GetSourceUrl().empty()) {
       return;
@@ -3683,14 +3815,20 @@ class WebClient : public BaseClient,
     StartSaveAs(browser, url.ToString());
   }
 
-  static void TogglePictureInPicture(CefRefPtr<CefBrowser> browser,
-                                     CefRefPtr<CefContextMenuParams> params) {
+  void TogglePictureInPicture(CefRefPtr<CefBrowser> browser,
+                              CefRefPtr<CefFrame> frame,
+                              CefRefPtr<CefContextMenuParams> params) {
+    if (frame && !frame->IsMain()) {
+      [view_ togglePictureInPicture:nil];
+      return;
+    }
     NSString* script = [NSString
-        stringWithFormat:@"(() => { %@ if (!m) return; "
-                         @"document.pictureInPictureElement === m ? "
+        stringWithFormat:@"(() => { %@ if (!m) return %s; "
+                         @"return document.pictureInPictureElement === m ? "
                          @"document.exitPictureInPicture() : "
                          @"m.requestPictureInPicture().catch(() => {}); })()",
-                         MediaAtPoint(browser, params, "HTMLVideoElement")];
+                         MediaAtPoint(browser, params, "HTMLVideoElement"),
+                         kTogglePiPScript];
     CefRefPtr<CefDictionaryValue> args = CefDictionaryValue::Create();
     args->SetString("expression", script.UTF8String);
     args->SetBool("userGesture", true);
@@ -3698,15 +3836,28 @@ class WebClient : public BaseClient,
   }
 
   static void ToggleMedia(CefRefPtr<CefBrowser> browser,
+                          CefRefPtr<CefFrame> frame,
                           CefRefPtr<CefContextMenuParams> params,
                           const char* property) {
-    NSString* script = [NSString
-        stringWithFormat:@"(() => { %@ if (m) m.%s = !m.%s; })()",
-                         MediaAtPoint(browser, params, "HTMLMediaElement"),
-                         property, property];
-    if (auto main = browser->GetMainFrame()) {
-      main->ExecuteJavaScript(script.UTF8String, "", 0);
+    CefRefPtr<CefFrame> target =
+        frame && frame->IsValid() ? frame : browser->GetMainFrame();
+    if (!target) {
+      return;
     }
+    NSString* script;
+    if (target->IsMain()) {
+      script = [NSString
+          stringWithFormat:@"(() => { %@ if (m) m.%s = !m.%s; })()",
+                           MediaAtPoint(browser, params, "HTMLMediaElement"),
+                           property, property];
+    } else {
+      script = [NSString
+          stringWithFormat:
+              @"(() => { const m = document.querySelector('video,audio'); "
+              @"if (m) m.%s = !m.%s; })()",
+              property, property];
+    }
+    target->ExecuteJavaScript(script.UTF8String, "", 0);
   }
 
   void AddExtensionItems(CefRefPtr<CefContextMenuParams> params,
@@ -3821,11 +3972,11 @@ class WebClient : public BaseClient,
         return true;
       case kLoopMedia:
       case kShowMediaControls:
-        ToggleMedia(browser, params,
+        ToggleMedia(browser, frame, params,
                     command_id == kLoopMedia ? "loop" : "controls");
         return true;
       case kPictureInPicture:
-        TogglePictureInPicture(browser, params);
+        TogglePictureInPicture(browser, frame, params);
         return true;
       case kSearchSelection:
         if ([view.delegate
@@ -4604,6 +4755,11 @@ class CookieKeys : public CefCookieVisitor {
   NSString* _pendingURL;
   BOOL _mediaPlaying;
   BOOL _capturing;
+  BOOL _videoPiP;
+  BOOL _documentPiP;
+  CFAbsoluteTime _pipExitTime;
+  CFAbsoluteTime _pipLeaveTime;
+  CFAbsoluteTime _pipFocusTime;
   BOOL _frozen;
   NSMutableArray<MBPermissionPrompt*>* _prompts;
   NSMutableDictionary<NSString*, NSString*>* _mediaFeatures;
@@ -5317,6 +5473,148 @@ class CookieKeys : public CefCookieVisitor {
   }
 }
 
+- (BOOL)inPictureInPicture {
+  return _videoPiP || _documentPiP;
+}
+
+- (void)notifyPiPChange:(BOOL)wasPiP wasBusy:(BOOL)wasBusy {
+  BOOL nowPiP = self.inPictureInPicture;
+  BOOL nowBusy = _mediaPlaying || _capturing || nowPiP;
+  if (wasBusy != nowBusy) {
+    [self.delegate webView:self didChangeBusy:nowBusy];
+  }
+  if (wasPiP != nowPiP &&
+      [self.delegate
+          respondsToSelector:@selector(webView:didChangePictureInPicture:)]) {
+    [self.delegate webView:self didChangePictureInPicture:nowPiP];
+  }
+}
+
+- (void)setDocumentPictureInPictureActive:(BOOL)active {
+  if (_documentPiP == active) {
+    return;
+  }
+  BOOL wasPiP = self.inPictureInPicture;
+  BOOL wasBusy = _mediaPlaying || _capturing || wasPiP;
+  _documentPiP = active;
+  [self notifyPiPChange:wasPiP wasBusy:wasBusy];
+}
+
+- (void)evaluatePiPScript:(const char*)script
+                 sessions:(NSArray<NSString*>*)sessions
+                    index:(NSUInteger)index
+               completion:(void (^_Nullable)(NSString* outcome))completion {
+  if (!_browser || _closing) {
+    if (completion) {
+      completion(@"none");
+    }
+    return;
+  }
+  NSData* json = [NSJSONSerialization dataWithJSONObject:@{
+    @"expression" : @(script),
+    @"userGesture" : @YES,
+    @"awaitPromise" : @YES,
+    @"returnByValue" : @YES
+  }
+                                                 options:0
+                                                   error:nil];
+  std::string params(static_cast<const char*>(json.bytes), json.length);
+  __weak MBWebView* weakSelf = self;
+  auto finish = [weakSelf, script, sessions, index, completion](
+                    bool success, const std::string& raw) {
+    NSString* outcome = @"none";
+    if (success) {
+      NSDictionary* dict = ParseObject(raw);
+      id value = dict[@"result"][@"value"];
+      if ([value isKindOfClass:NSString.class]) {
+        outcome = value;
+      }
+    }
+    if (![outcome isEqualToString:@"none"] || index >= sessions.count) {
+      if (completion) {
+        completion(outcome);
+      }
+      return;
+    }
+    MBWebView* strongSelf = weakSelf;
+    if (!strongSelf) {
+      if (completion) {
+        completion(@"none");
+      }
+      return;
+    }
+    [strongSelf evaluatePiPScript:script
+                         sessions:sessions
+                            index:index + 1
+                       completion:completion];
+  };
+  if (index == 0) {
+    _client->CallRaw(_browser, "Runtime.evaluate", params, finish);
+  } else {
+    _client->CallInSession(_browser, "Runtime.evaluate", params,
+                           sessions[index - 1].UTF8String, finish);
+  }
+}
+
+- (void)togglePictureInPicture:(void (^_Nullable)(BOOL active))completion {
+  if (!_browser || _closing) {
+    if (completion) {
+      completion(NO);
+    }
+    return;
+  }
+  if (_videoPiP) {
+    [self exitPictureInPicture];
+    if (completion) {
+      completion(NO);
+    }
+    return;
+  }
+  [self evaluatePiPScript:kTogglePiPScript
+                 sessions:_frameSessions.allValues ?: @[]
+                    index:0
+               completion:^(NSString* outcome) {
+                 BOOL active = [outcome isEqualToString:@"entered"];
+                 if (completion) {
+                   completion(active);
+                 }
+               }];
+}
+
+- (void)enterPictureInPictureAutomatically:
+    (void (^_Nullable)(BOOL entered))completion {
+  if (!_browser || _closing || self.inPictureInPicture) {
+    if (completion) {
+      completion(NO);
+    }
+    return;
+  }
+  [self evaluatePiPScript:kAutoPiPScript
+                 sessions:_frameSessions.allValues ?: @[]
+                    index:0
+               completion:^(NSString* outcome) {
+                 BOOL entered = [outcome isEqualToString:@"entered"];
+                 if (completion) {
+                   completion(entered);
+                 }
+               }];
+}
+
+- (void)exitPictureInPicture {
+  if (!_browser) {
+    return;
+  }
+  _pipExitTime = CFAbsoluteTimeGetCurrent();
+  std::vector<CefString> frames;
+  _browser->GetFrameIdentifiers(frames);
+  for (const CefString& id : frames) {
+    CefRefPtr<CefFrame> frame = _browser->GetFrameByIdentifier(id);
+    if (frame && frame->IsValid()) {
+      frame->ExecuteJavaScript(kExitPiPScript, "", 0);
+    }
+  }
+}
+
 - (void)setFrozen:(BOOL)frozen {
   if (!_browser || _frozen == frozen) {
     return;
@@ -5518,16 +5816,66 @@ class CookieKeys : public CefCookieVisitor {
   if (DebugEvents()) {
     NSLog(@"tab %llu: closed", _tabID);
   }
+  _videoPiP = NO;
+  _documentPiP = NO;
   _browser = nullptr;
   [self.delegate webViewDidClose:self];
   [g_views removeObject:self];
 }
 
 - (void)engineSetMediaPlaying:(BOOL)playing {
-  BOOL wasBusy = _mediaPlaying || _capturing;
+  BOOL wasBusy = _mediaPlaying || _capturing || self.inPictureInPicture;
   _mediaPlaying = playing;
-  if (wasBusy != (_mediaPlaying || _capturing)) {
-    [self.delegate webView:self didChangeBusy:!wasBusy];
+  BOOL nowBusy = _mediaPlaying || _capturing || self.inPictureInPicture;
+  if (wasBusy != nowBusy) {
+    [self.delegate webView:self didChangeBusy:nowBusy];
+  }
+}
+
+- (void)engineSetVideoPiP:(BOOL)active backToTab:(BOOL)backToTab {
+  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+  if (!active && _videoPiP) {
+    _pipLeaveTime = now;
+  }
+  if (_videoPiP != active) {
+    BOOL wasPiP = self.inPictureInPicture;
+    BOOL wasBusy = _mediaPlaying || _capturing || wasPiP;
+    _videoPiP = active;
+    [self notifyPiPChange:wasPiP wasBusy:wasBusy];
+  }
+  if (active) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      for (NSWindow* w in NSApp.windows) {
+        if (w.level == NSFloatingWindowLevel && w.isVisible &&
+            ![w isKindOfClass:NSPanel.class]) {
+          w.collectionBehavior |= NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                  NSWindowCollectionBehaviorFullScreenAuxiliary;
+        }
+      }
+    });
+  } else if (backToTab && (_pipExitTime == 0 || now - _pipExitTime > 0.5) &&
+             (_pipFocusTime == 0 || now - _pipFocusTime > 0.3)) {
+    _pipFocusTime = now;
+    if ([self.delegate
+            respondsToSelector:
+                @selector(webViewRequestsFocusFromPictureInPicture:)]) {
+      [self.delegate webViewRequestsFocusFromPictureInPicture:self];
+    }
+  }
+}
+
+- (void)engineDidRequestFocus {
+  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+  BOOL recent = _pipLeaveTime > 0 && now - _pipLeaveTime < 0.5 &&
+                (_pipExitTime == 0 || now - _pipExitTime > 0.5);
+  if ((_videoPiP || recent) && self.isHiddenOrHasHiddenAncestor &&
+      (_pipFocusTime == 0 || now - _pipFocusTime > 0.3)) {
+    _pipFocusTime = now;
+    if ([self.delegate
+            respondsToSelector:
+                @selector(webViewRequestsFocusFromPictureInPicture:)]) {
+      [self.delegate webViewRequestsFocusFromPictureInPicture:self];
+    }
   }
 }
 
@@ -5553,10 +5901,11 @@ class CookieKeys : public CefCookieVisitor {
 }
 
 - (void)engineSetCapturing:(BOOL)capturing {
-  BOOL wasBusy = _mediaPlaying || _capturing;
+  BOOL wasBusy = _mediaPlaying || _capturing || self.inPictureInPicture;
   _capturing = capturing;
-  if (wasBusy != (_mediaPlaying || _capturing)) {
-    [self.delegate webView:self didChangeBusy:!wasBusy];
+  BOOL nowBusy = _mediaPlaying || _capturing || self.inPictureInPicture;
+  if (wasBusy != nowBusy) {
+    [self.delegate webView:self didChangeBusy:nowBusy];
   }
 }
 

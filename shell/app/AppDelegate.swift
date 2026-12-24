@@ -26,7 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         default: break
         }
         NSApp.mainMenu = buildMainMenu().addingFindItems(target: self).addingPageItems()
-            .addingPrivateWindowItem(target: self).addingSplitItems()
+            .addingPrivateWindowItem(target: self).addingSplitItems().addingPiPItems()
         let extensions = ExtensionHost(core: core, devTools: BrowserDevTools(available: hasBrowserDevTools),
                                        dataDirectory: dataDirectory)
         ExtensionHost.shared = extensions

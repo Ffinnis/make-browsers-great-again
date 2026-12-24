@@ -186,7 +186,7 @@ final class BrowserStore: NSObject {
         observers.append(Observer(owner: owner, handle: handle))
     }
 
-    private func changed(_ change: StoreChange) {
+    func changed(_ change: StoreChange) {
         observers.removeAll { $0.owner == nil }
         for observer in observers where observer.owner != nil {
             observer.handle(change)
@@ -325,13 +325,12 @@ final class BrowserStore: NSObject {
         nav = visible.flatMap { navStates[$0] } ?? NavState()
         publishBlockedCount()
         if lastVisibleTab != visible {
-            if let previous = lastVisibleTab {
-                views[previous]?.probeMedia()
-                if devStates[previous]?.picking == true {
-                    devStates[previous]?.picking = false
-                    views[previous]?.setPicking(false)
-                }
+            let previous = lastVisibleTab
+            if let previous, devStates[previous]?.picking == true {
+                devStates[previous]?.picking = false
+                views[previous]?.setPicking(false)
             }
+            handleTabSwitchForPiP(from: previous, to: visible)
             lastVisibleTab = visible
             passwords.hide()
             changed(.developer)
@@ -385,8 +384,7 @@ final class BrowserStore: NSObject {
             }
             updateTrafficLights()
         }
-        webContainer.stopDrawing(view)
-        view.close()
+        tearDownView(view, id: id)
     }
 
     private func destroyViews(_ ids: [UInt64]?) {
@@ -734,7 +732,7 @@ final class BrowserStore: NSObject {
         var found: (TabInfo, SpaceInfo)?
         for space in snapshot.spaces {
             for tab in space.favorites + space.pinned.compactMap(\.tab) + space.today
-                where !isVisiblePane(tab.id) && tab.live && (tab.audible || tab.id == pausedMediaTab)
+                where !isVisiblePane(tab.id) && tab.live && (tab.audible || tab.id == pausedMediaTab || isInPictureInPicture(tab.id))
                 && !Self.open.allObjects.contains(where: { $0.isShowing(tab.id) }) {
                 if tab.id == pausedMediaTab { return (tab, space) }
                 if found == nil { found = (tab, space) }

@@ -123,6 +123,7 @@ private final class RailTabView: HoverView {
     private let store: BrowserStore
     private let fill = FillLayer()
     private let icon = NSImageView()
+    private let pipBadge = NSImageView()
     private let equalizer = EqualizerView()
     private var tab: TabInfo?
     private var space: SpaceInfo?
@@ -134,8 +135,12 @@ private final class RailTabView: HoverView {
         layer?.addSublayer(fill)
         icon.imageScaling = .scaleProportionallyUpOrDown
         icon.contentTintColor = .secondaryLabelColor
+        pipBadge.image = .symbol("pip.fill", size: 8, weight: .medium)
+        pipBadge.contentTintColor = .controlAccentColor
+        pipBadge.isHidden = true
         equalizer.onClick = { [weak self] in if let self, let tab { store.toggleMute(tab.id) } }
         addSubview(icon)
+        addSubview(pipBadge)
         addSubview(equalizer)
     }
 
@@ -147,10 +152,12 @@ private final class RailTabView: HoverView {
         self.space = space
         icon.image = FaviconCache.shared.image(for: tab)
         icon.alphaValue = tab.live || space.activeTab == tab.id ? 1 : 0.55
-        equalizer.isHidden = !tab.audible && !tab.muted
+        let inPiP = store.isInPictureInPicture(tab.id)
+        pipBadge.isHidden = !inPiP
+        equalizer.isHidden = inPiP || (!tab.audible && !tab.muted)
         equalizer.showMuted(tab.muted)
         equalizer.playing = tab.audible && store.pausedMediaTab != tab.id && !tab.muted
-        toolTip = tab.displayTitle
+        toolTip = inPiP ? "\(tab.displayTitle) — Picture in Picture" : tab.displayTitle
         needsDisplay = true
         updateLayer()
     }
@@ -162,6 +169,7 @@ private final class RailTabView: HoverView {
         fill.frame = bounds
         CATransaction.commit()
         icon.frame = NSRect(x: bounds.midX - 9, y: bounds.midY - 9, width: 18, height: 18)
+        pipBadge.frame = NSRect(x: bounds.width - 13, y: bounds.height - 12, width: 11, height: 10)
         equalizer.frame = NSRect(x: bounds.width - 12, y: bounds.height - 11, width: 9, height: 8)
     }
 

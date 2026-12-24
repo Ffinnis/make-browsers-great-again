@@ -101,6 +101,11 @@ typedef void (^MBCredentialsHandler)(
                          reply:(void (^)(NSString* _Nullable user,
                                          NSString* _Nullable password))reply;
 - (BOOL)webView:(MBWebView*)view hostsPopup:(MBWebView*)popup size:(NSSize)size;
+- (BOOL)webView:(MBWebView*)view
+    hostsPictureInPicture:(MBWebView*)pip
+                     size:(NSSize)size;
+- (void)webView:(MBWebView*)view didChangePictureInPicture:(BOOL)active;
+- (void)webViewRequestsFocusFromPictureInPicture:(MBWebView*)view;
 @end
 
 @interface MBNavigationEntry : NSObject
@@ -346,6 +351,14 @@ typedef void (^MBExtensionBridge)(NSString* profilePath,
 - (void)runScript:(NSString*)script inFrame:(NSString*)frameID;
 - (void)probeMedia;
 - (void)setMediaPaused:(BOOL)paused;
+@property(nonatomic, readonly) BOOL inPictureInPicture;
+- (void)setDocumentPictureInPictureActive:(BOOL)active;
+- (void)togglePictureInPicture:(void (^_Nullable)(BOOL active))completion
+    NS_SWIFT_NAME(togglePictureInPicture(_:));
+- (void)enterPictureInPictureAutomatically:
+    (void (^_Nullable)(BOOL entered))completion
+    NS_SWIFT_NAME(enterPictureInPictureAutomatically(_:));
+- (void)exitPictureInPicture;
 - (void)setFrozen:(BOOL)frozen;
 - (void)close;
 - (void)closeAskingPage:(void (^)(BOOL closed))reply;

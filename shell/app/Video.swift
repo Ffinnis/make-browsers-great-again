@@ -9,3 +9,30 @@ extension BrowserStore {
         refresh()
     }
 }
+
+@MainActor
+enum VideoSettings {
+    static func rows(
+        store: BrowserStore,
+        label: (String) -> NSTextField,
+        caption: (String) -> NSTextField,
+        checkbox: (String, @escaping (Bool) -> Void) -> NSButton,
+        onRefresh: (@escaping () -> Void) -> Void
+    ) -> [[NSView]] {
+        let autoPiP = checkbox("Automatically enter Picture in Picture when switching tabs") { on in
+            PiPSettings.autoPiP = on
+        }
+        onRefresh { autoPiP.state = PiPSettings.autoPiP ? .on : .off }
+        let pipAbout = "When you leave a tab that's playing video, it floats over other tabs and returns when you come back."
+        let convert = checkbox("Play H.264 video by converting it") { [store] on in store.setConvertsVideo(on) }
+        onRefresh { [store] in convert.state = store.convertsVideo ? .on : .off }
+        let about = "Sites like X, Reddit and Twitch send video in a format the engine can't play. "
+            + "MBGA converts it as it plays, which uses more battery. Applies to pages you load afterwards."
+        return [
+            [label("Video:"), autoPiP],
+            [NSGridCell.emptyContentView, caption(pipAbout)],
+            [NSGridCell.emptyContentView, convert],
+            [NSGridCell.emptyContentView, caption(about)],
+        ]
+    }
+}

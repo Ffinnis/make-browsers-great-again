@@ -182,6 +182,9 @@ private final class SettingsPaneController: NSViewController {
             if awake.currentEditor() == nil { awake.stringValue = store.keepAwakeSites.joined(separator: ", ") }
         }
 
+        let video = VideoSettings.rows(store: store, label: label, caption: caption, checkbox: checkbox) {
+            refreshers.append($0)
+        }
         return [
             [label("Default browser:"), DefaultBrowserControl()],
             [label("Sidebar:"), layout],
@@ -195,15 +198,7 @@ private final class SettingsPaneController: NSViewController {
             [NSGridCell.emptyContentView, caption("Beyond this many, the tabs you used longest ago go to sleep first. When your Mac runs low on memory, tabs go to sleep sooner whatever you choose.")],
             [label("Keep awake:"), awake],
             [NSGridCell.emptyContentView, caption("Tabs of these sites, with their subdomains, are never put to sleep, frozen or archived, so mail and chat keep notifying you. Separate them with commas.")],
-        ] + memoryRows() + videoRows() + updateRows()
-    }
-
-    private func videoRows() -> [[NSView]] {
-        let convert = checkbox("Play H.264 video by converting it") { [store] on in store.setConvertsVideo(on) }
-        refreshers.append { [store] in convert.state = store.convertsVideo ? .on : .off }
-        let about = "Sites like X, Reddit and Twitch send video in a format the engine can't play. "
-            + "MBGA converts it as it plays, which uses more battery. Applies to pages you load afterwards."
-        return [[label("Video:"), convert], [NSGridCell.emptyContentView, caption(about)]]
+        ] + memoryRows() + video + updateRows()
     }
 
     private func updateRows() -> [[NSView]] {

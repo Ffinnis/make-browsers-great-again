@@ -4,7 +4,7 @@ let sidebarRowHeight: CGFloat = 30
 
 struct TabRowData: Equatable {
     let tab: TabInfo
-    let active, splitPeer, inSplit, pinned, inLittleWindow, mediaPaused: Bool
+    let active, splitPeer, inSplit, pinned, inLittleWindow, inPictureInPicture, mediaPaused: Bool
     let depth: Int
 }
 
@@ -186,10 +186,9 @@ final class SpacePageView: FlippedView, NSTableViewDataSource, NSTableViewDelega
         var out: [SidebarRow] = []
         let peers = Set(space.activeTab.flatMap { id in space.splits.first { $0.tabs.contains(id) }?.tabs } ?? [])
         func data(_ tab: TabInfo, depth: Int, pinned: Bool) -> TabRowData {
-            TabRowData(tab: tab, active: space.activeTab == tab.id,
-                       splitPeer: space.activeTab != tab.id && peers.contains(tab.id),
-                       inSplit: store.isInSplit(tab.id, in: space), pinned: pinned,
-                       inLittleWindow: store.isInLittleWindow(tab.id), mediaPaused: store.pausedMediaTab == tab.id, depth: depth)
+            TabRowData(tab: tab, active: space.activeTab == tab.id, splitPeer: space.activeTab != tab.id && peers.contains(tab.id),
+                       inSplit: store.isInSplit(tab.id, in: space), pinned: pinned, inLittleWindow: store.isInLittleWindow(tab.id),
+                       inPictureInPicture: store.isInPictureInPicture(tab.id), mediaPaused: store.pausedMediaTab == tab.id, depth: depth)
         }
         for row in space.pinned {
             if let tab = row.tab {
@@ -593,10 +592,10 @@ final class TabCellView: NSTableCellView, HoverAware {
         let animated = accessoryTab == data.tab.id
         accessoryTab = data.tab.id
         let showClose = hovering && (!data.pinned || data.tab.live)
-        badge.image = .symbol(data.inLittleWindow ? "macwindow" : "rectangle.split.2x1", size: 10, weight: .regular)
-        badge.toolTip = data.inLittleWindow ? "Open in a little window" : "Open in Split View"
+        badge.image = data.badgeIndicator.flatMap { .symbol($0.symbol, size: 10, weight: .regular) }
+        badge.toolTip = data.badgeIndicator?.tip
         close.setVisible(showClose, animated: animated)
-        badge.setVisible(!showClose && (data.inLittleWindow || data.inSplit), animated: animated)
+        badge.setVisible(!showClose && data.badgeIndicator != nil, animated: animated)
         equalizer.isHidden = !data.tab.audible && !data.tab.muted
         equalizer.playing = data.tab.audible && !data.mediaPaused && !data.tab.muted
         equalizer.showMuted(data.tab.muted)
@@ -613,7 +612,7 @@ final class TabCellView: NSTableCellView, HoverAware {
         favicon.frame = NSRect(x: leading, y: midY - 8, width: 16, height: 16)
         close.frame = NSRect(x: bounds.width - 26, y: midY - 10, width: 20, height: 20)
         badge.frame = NSRect(x: bounds.width - 24, y: midY - 7, width: 16, height: 14)
-        let occupied = data.map { (hovering && (!$0.pinned || $0.tab.live)) || $0.inLittleWindow || $0.inSplit } ?? false
+        let occupied = data.map { (hovering && (!$0.pinned || $0.tab.live)) || $0.badgeIndicator != nil } ?? false
         let trailing: CGFloat = (occupied ? 30 : 8) + (equalizer.isHidden ? 0 : 20)
         equalizer.frame = NSRect(x: bounds.width - trailing + 6, y: midY - 5.5, width: 12, height: 11)
         let titleX = leading + 24
