@@ -1,4 +1,9 @@
+#include <mach-o/dyld.h>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
 
 #include "include/cef_app.h"
@@ -49,8 +54,38 @@ void EvalInContext(CefRefPtr<CefV8Context> context, const std::string& code) {
   context->Eval(code, "", 0, retval, exception);
 }
 
+std::string LoadBundledMediaShim() {
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  if (size == 0) {
+    return {};
+  }
+  std::string exe(size, '\0');
+  if (_NSGetExecutablePath(exe.data(), &size) != 0) {
+    return {};
+  }
+  std::error_code ec;
+  std::filesystem::path p = std::filesystem::canonical(exe.c_str(), ec);
+  if (ec) {
+    p = exe.c_str();
+  }
+  std::filesystem::path shim =
+      p.parent_path().parent_path().parent_path().parent_path().parent_path() /
+      "Resources" / "media" / "shim.js";
+  std::ifstream in(shim, std::ios::binary);
+  if (!in) {
+    return {};
+  }
+  std::ostringstream out;
+  out << in.rdbuf();
+  return out.str();
+}
+
 class HelperApp : public CefApp, public CefRenderProcessHandler {
  public:
+  explicit HelperApp(std::string bundled_shim)
+      : bundled_shim_(std::move(bundled_shim)) {}
+
   CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override {
     return this;
   }
@@ -72,6 +107,12 @@ class HelperApp : public CefApp, public CefRenderProcessHandler {
     state.doc_script = extra_info->GetString("doc_script").ToString();
     if (extra_info->HasKey("low_power")) {
       low_power_ = extra_info->GetBool("low_power");
+    }
+    if (extra_info->HasKey("hw_video_prefix")) {
+      std::string prefix = extra_info->GetString("hw_video_prefix").ToString();
+      if (!prefix.empty()) {
+        hw_video_prefix_ = std::move(prefix);
+      }
     }
     if (extra_info->HasKey("media_shim")) {
       std::string shim = extra_info->GetString("media_shim").ToString();
@@ -152,11 +193,18 @@ class HelperApp : public CefApp, public CefRenderProcessHandler {
       if (frame->IsMain()) {
         EvalInContext(context, kMediaObserverScript);
       }
-      if (state && state->convert_video && !media_shim_.empty()) {
+      if (state && state->convert_video) {
         if (low_power_) {
           EvalInContext(context, "window.__mbgaLowPower=true;");
         }
-        EvalInContext(context, media_shim_);
+        if (!media_shim_.empty()) {
+          EvalInContext(context, media_shim_);
+        } else if (!bundled_shim_.empty()) {
+          if (!hw_video_prefix_.empty()) {
+            EvalInContext(context, hw_video_prefix_);
+          }
+          EvalInContext(context, bundled_shim_);
+        }
       }
     }
     if (frame->IsMain() && state && !state->doc_script.empty()) {
@@ -175,6 +223,8 @@ class HelperApp : public CefApp, public CefRenderProcessHandler {
   };
 
   std::map<int, BrowserState> browsers_;
+  std::string bundled_shim_;
+  std::string hw_video_prefix_;
   std::string media_shim_;
   bool low_power_ = false;
 
@@ -196,7 +246,15 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  std::string bundled_shim;
+  for (int i = 1; i < argc; i++) {
+    if (std::strcmp(argv[i], "--type=renderer") == 0) {
+      bundled_shim = LoadBundledMediaShim();
+      break;
+    }
+  }
+
   CefMainArgs main_args(argc, argv);
-  CefRefPtr<HelperApp> app(new HelperApp);
+  CefRefPtr<HelperApp> app(new HelperApp(std::move(bundled_shim)));
   return CefExecuteProcess(main_args, app, nullptr);
 }

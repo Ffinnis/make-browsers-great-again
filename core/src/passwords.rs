@@ -16,7 +16,7 @@ pub struct Login {
     pub changed_ms: u64,
 }
 
-#[derive(Serialize, Deserialize, Default, Debug)]
+#[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct Store {
     pub logins: Vec<Login>,
     pub never: Vec<(Id, String)>,

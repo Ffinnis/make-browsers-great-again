@@ -7,6 +7,8 @@ final class StatusBubble: NSView {
     private let fill = FillLayer()
     private unowned let container: WebContainerView
     private weak var source: MBWebView?
+    private var preconnectTimer: Timer?
+    private var preconnectTarget = ""
 
     static func of(_ store: BrowserStore) -> StatusBubble {
         if let bubble = all.object(forKey: store) { return bubble }
@@ -37,8 +39,9 @@ final class StatusBubble: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func show(_ text: String, from view: MBWebView) {
+    func show(_ text: String, from view: MBWebView, currentURL: String) {
         source = view
+        schedulePreconnect(text, from: view, currentURL: currentURL)
         guard !text.isEmpty, let card = container.superview else {
             isHidden = true
             return
@@ -47,6 +50,31 @@ final class StatusBubble: NSView {
         label.stringValue = text
         place()
         isHidden = false
+    }
+
+    private func schedulePreconnect(_ text: String, from view: MBWebView, currentURL: String) {
+        guard text != preconnectTarget else { return }
+        preconnectTimer?.invalidate()
+        preconnectTimer = nil
+        preconnectTarget = text
+        guard let target = URL(string: text),
+              let scheme = target.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = target.host, !host.isEmpty else { return }
+        if let current = URL(string: currentURL),
+           current.scheme?.lowercased() == scheme,
+           current.host?.lowercased() == host.lowercased(),
+           current.port == target.port {
+            return
+        }
+        let timer = Timer(timeInterval: 0.1, repeats: false) { [weak self, weak view] _ in
+            MainActor.assumeIsolated {
+                guard let self, let view, self.source === view, self.preconnectTarget == text else { return }
+                view.preconnectURL(text)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        preconnectTimer = timer
     }
 
     private func place() {
@@ -80,7 +108,8 @@ final class StatusBubble: NSView {
 extension BrowserStore {
     nonisolated func webView(_ view: MBWebView, didChangeStatus status: String) {
         MainActor.assumeIsolated {
-            StatusBubble.of(self).show(view === visibleView ? status : "", from: view)
+            let current = view === visibleView ? (visibleTab?.url ?? "") : ""
+            StatusBubble.of(self).show(view === visibleView ? status : "", from: view, currentURL: current)
         }
     }
 }

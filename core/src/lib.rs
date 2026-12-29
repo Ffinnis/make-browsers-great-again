@@ -1380,27 +1380,31 @@ impl BrowserCore {
 
     pub fn persist(&self) -> bool {
         let _persist_guard = self.persist_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (dir, passwords_json, history_json, downloads_json, state_json) = {
+        let (dir, passwords_snap, history_snap, downloads_snap, state_snap) = {
             let mut inner = self.lock();
             let dir = inner.data_dir.clone();
-            let passwords_json = inner.passwords_dirty.then(|| serde_json::to_vec(&inner.passwords).ok());
-            if passwords_json.as_ref().is_some_and(Option::is_some) {
+            let passwords_snap = inner.passwords_dirty.then(|| {
                 inner.passwords_dirty = false;
-            }
-            let history_json = inner.history_dirty.then(|| serde_json::to_vec(&inner.history).ok());
-            if history_json.as_ref().is_some_and(Option::is_some) {
+                inner.passwords.clone()
+            });
+            let history_snap = inner.history_dirty.then(|| {
                 inner.history_dirty = false;
-            }
-            let downloads_json = inner.downloads_dirty.then(|| serde_json::to_vec(&inner.downloads).ok());
-            if downloads_json.as_ref().is_some_and(Option::is_some) {
+                inner.history.clone()
+            });
+            let downloads_snap = inner.downloads_dirty.then(|| {
                 inner.downloads_dirty = false;
-            }
-            let state_json = inner.dirty.then(|| serde_json::to_vec(&*inner.state.persisted()).ok());
-            if state_json.as_ref().is_some_and(Option::is_some) {
+                inner.downloads.clone()
+            });
+            let state_snap = inner.dirty.then(|| {
                 inner.dirty = false;
-            }
-            (dir, passwords_json, history_json, downloads_json, state_json)
+                inner.state.persisted().into_owned()
+            });
+            (dir, passwords_snap, history_snap, downloads_snap, state_snap)
         };
+        let passwords_json = passwords_snap.map(|v| serde_json::to_vec(&v).ok());
+        let history_json = history_snap.map(|v| serde_json::to_vec(&v).ok());
+        let downloads_json = downloads_snap.map(|v| serde_json::to_vec(&v).ok());
+        let state_json = state_snap.map(|v| serde_json::to_vec(&v).ok());
         let mut ok = true;
         let mut failed_passwords = false;
         let mut failed_history = false;

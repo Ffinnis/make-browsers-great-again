@@ -208,6 +208,27 @@ extension BrowserStore {
         for id in ids { warmTab(id) }
     }
 
+    func paneIDs(in snap: Snapshot) -> [UInt64] {
+        if contentFullscreen, let full = splits.fullscreenTabID, views[full] != nil { return [full] }
+        let space = snap.spaces.first { $0.id == snap.activeSpace } ?? snap.spaces[0]
+        guard let id = space.activeTab else { return [] }
+        if let split = space.splits.first(where: { $0.tabs.contains(id) }) { return split.tabs }
+        return [id]
+    }
+
+    func ensureVisibleViews(in snap: Snapshot) {
+        for id in paneIDs(in: snap) {
+            if views[id] == nil, let tab = core.tab(id: id) {
+                if let holder = Self.holder(of: id) {
+                    if isFront || !holder.isShowing(id) { adopt(id, from: holder) }
+                } else {
+                    createView(for: tab, foreground: true, notify: false)
+                }
+            }
+            if core.thaw(id: id) { views[id]?.setFrozen(false) }
+        }
+    }
+
     func syncSplitViews(switchedSpace: Bool) -> Bool {
         let panes = visiblePaneIDs
         for id in panes {
@@ -215,7 +236,7 @@ extension BrowserStore {
                 if let holder = Self.holder(of: id) {
                     if isFront || !holder.isShowing(id) { adopt(id, from: holder) }
                 } else {
-                    createView(for: tab)
+                    createView(for: tab, foreground: true)
                 }
             }
             if core.thaw(id: id) { views[id]?.setFrozen(false) }

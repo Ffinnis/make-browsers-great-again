@@ -291,6 +291,9 @@ typedef void (^MBExtensionBridge)(NSString* profilePath,
 @property(nonatomic, readonly, getter=isPopup) BOOL popup;
 
 - (void)loadURL:(NSString*)url;
+- (void)navigateFromSpareToURL:(NSString*)url
+    NS_SWIFT_NAME(navigateFromSpare(toURL:));
+- (void)preconnectURL:(NSString*)url;
 - (void)goBack;
 - (void)goForward;
 - (void)reload;

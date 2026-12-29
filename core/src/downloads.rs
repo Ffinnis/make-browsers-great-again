@@ -30,7 +30,7 @@ pub struct Download {
     pub ephemeral: bool,
 }
 
-#[derive(Serialize, Deserialize, Default, Debug)]
+#[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct Downloads {
     next_id: u64,
     #[serde(serialize_with = "lasting")]

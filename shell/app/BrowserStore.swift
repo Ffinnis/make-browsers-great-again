@@ -92,6 +92,7 @@ final class BrowserStore: NSObject {
     var commandBar: CommandBarMode? {
         didSet {
             if commandBar != nil { releaseWebFocus() }
+            warmer.commandBarChanged(commandBar)
             if commandBar != oldValue { changed(.commandBar) }
         }
     }
@@ -300,13 +301,19 @@ final class BrowserStore: NSObject {
 
     func refresh(animation: Motion.Curve? = nil) {
         refreshPending = false
-        if core.revision() != snapshot.revision {
-            noteCore(core.snapshot().seen(fromPrivateSpace: privateSpace))
+        let changed = core.revision() != snapshot.revision
+        if changed { noteCore(core.snapshot().seen(fromPrivateSpace: privateSpace)) }
+        let next = changed ? ownView(of: coreSnapshot) : snapshot
+        let switchedSpace = shownSpace != nil && shownSpace != next.activeSpace
+        shownSpace = next.activeSpace
+        ensureVisibleViews(in: next)
+        if core.revision() != coreSnapshot.revision { noteCore(core.snapshot().seen(fromPrivateSpace: privateSpace)) }
+        if changed || coreSnapshot.revision != snapshot.revision {
             applyChoices(animation: animation)
             schedulePersist()
             for store in Self.open.allObjects where store !== self { store.setNeedsRefresh() }
         }
-        syncWebViews()
+        syncWebViews(switchedSpace: switchedSpace)
     }
 
     private func applyChoices(animation: Motion.Curve? = nil) {
@@ -317,11 +324,11 @@ final class BrowserStore: NSObject {
         pager.show(activeSpaceIndex, animated: true)
     }
 
-    private func syncWebViews() {
+    private func syncWebViews(switchedSpace: Bool? = nil) {
         let visible = visibleTabID
-        let switchedSpace = shownSpace != nil && shownSpace != snapshot.activeSpace
+        let switched = switchedSpace ?? (shownSpace != nil && shownSpace != snapshot.activeSpace)
         shownSpace = snapshot.activeSpace
-        visibleTabElsewhere = syncSplitViews(switchedSpace: switchedSpace)
+        visibleTabElsewhere = syncSplitViews(switchedSpace: switched)
         syncMirror()
         nav = visible.flatMap { navStates[$0] } ?? NavState()
         publishBlockedCount()
@@ -342,19 +349,12 @@ final class BrowserStore: NSObject {
         }
     }
 
-    func createView(for tab: TabInfo) {
-        guard Self.holder(of: tab.id) == nil, let profile = core.profileOfTab(tabId: tab.id) else { return }
-        let url = tab.url.isEmpty ? "about:blank" : tab.url
-        let view = MBWebView(url: url, profilePath: core.profileDir(profileId: profile), tabID: tab.id)
-        view.delegate = self
-        view.audioMuted = tab.muted
-        view.picksForInspector = !DeveloperSettings.usesChromeDevTools
-        if let state = devStates[tab.id] { view.apply(state) }
-        views[tab.id] = view
-        webContainer.add(view)
-        core.viewCreated(id: tab.id)
-        core.setLive(id: tab.id, live: true)
-        setNeedsRefresh()
+    func applySavedDevState(to view: MBWebView, tabID: UInt64) {
+        if let state = devStates[tabID] { view.apply(state) }
+    }
+
+    func createView(for tab: TabInfo, foreground: Bool = false, notify: Bool = true) {
+        makeOrAdoptView(for: tab, foreground: foreground, notify: notify)
     }
 
     func destroyView(_ id: UInt64) {
@@ -1120,6 +1120,7 @@ extension BrowserStore {
     func windowClosed() {
         Self.open.remove(self)
         if isFront { Self.front = nil }
+        warmer.tearDown()
         splits.tearDown()
         for id in Array(views.keys) {
             dropView(id)

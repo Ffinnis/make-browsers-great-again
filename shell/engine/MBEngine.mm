@@ -832,7 +832,7 @@ CefRefPtr<CefDictionaryValue> BrowserExtraInfo(const std::string& url) {
   info->SetBool("convert_video", convert);
   info->SetBool("low_power", g_low_power_mode);
   if (convert) {
-    info->SetString("media_shim", MediaShim());
+    info->SetString("hw_video_prefix", HardwareVideoCapabilitiesPrefix());
   }
   CefURLParts parts;
   if (!url.empty() && CefParseURL(url, parts)) {
@@ -1337,7 +1337,12 @@ class BrowserApp : public CefApp, public CefBrowserProcessHandler {
     AppendDefaultSwitch(command_line, "process-per-site");
     if (!g_strict_site_isolation) {
       AppendToListSwitch(command_line, "disable-features", "SitePerProcess");
-      AppendDefaultSwitch(command_line, "renderer-process-limit", "6");
+      AppendDefaultSwitch(command_line, "renderer-process-limit", "10");
+      AppendToListSwitch(
+          command_line, "enable-features",
+          "AndroidWarmUpSpareRendererWithTimeout:"
+          "spare_renderer_creation_timing/delayed-during-loading/"
+          "spare_renderer_timeout_seconds/0");
       if (!g_isolated_origins.empty()) {
         AppendDefaultSwitch(command_line, "isolate-origins",
                             g_isolated_origins);
@@ -1379,7 +1384,7 @@ class BrowserApp : public CefApp, public CefBrowserProcessHandler {
     command_line->AppendSwitch("disable-chrome-login-prompt");
     AppendToListSwitch(
         command_line, "disable-features",
-        "SpareRendererForSitePerProcess,OptimizationHints,"
+        "OptimizationHints,"
         "OptimizationGuideModelDownloading,OptimizationHintsFetching,"
         "OptimizationTargetPrediction,SegmentationPlatform,"
         "AutofillServerCommunication,MediaRouter,DialMediaRouteProvider,"
@@ -2731,6 +2736,10 @@ class WebClient : public BaseClient,
     console_warnings_ = 0;
     ReportConsole();
     std::string url = frame->GetURL().ToString();
+    if (reset_history_on_commit_ && !url.empty() && url != "about:blank") {
+      reset_history_on_commit_ = false;
+      Call(browser, "Page.resetNavigationHistory", nullptr);
+    }
     if (DebugEvents()) {
       NSLog(@"load start %s after %.0f ms", url.c_str(),
             (CFAbsoluteTimeGetCurrent() - created_) * 1000);
@@ -2860,7 +2869,7 @@ class WebClient : public BaseClient,
     MBWebView* view = view_;
     [view.delegate webView:view
           didChangeLoading:isLoading
-                 canGoBack:canGoBack
+                 canGoBack:reset_history_on_commit_ ? NO : canGoBack
               canGoForward:canGoForward];
     [view engineSecurityMayHaveChanged];
   }
@@ -2899,6 +2908,8 @@ class WebClient : public BaseClient,
     }
     return false;
   }
+
+  void MarkSpareNavigation() { reset_history_on_commit_ = true; }
 
   void PrepareDocScript(CefRefPtr<CefBrowser> browser, const std::string& url) {
     pending_doc_url_.clear();
@@ -4103,6 +4114,7 @@ class WebClient : public BaseClient,
   std::map<std::string, int> own_attaches_;
   std::string pending_doc_url_;
   std::string pending_doc_script_;
+  bool reset_history_on_commit_ = false;
   CodecDelivery codec_;
 
   IMPLEMENT_REFCOUNTING(WebClient);
@@ -4792,6 +4804,8 @@ class CookieKeys : public CefCookieVisitor {
   CefRefPtr<WebClient> _client;
   CefRefPtr<CefBrowser> _browser;
   NSString* _pendingURL;
+  BOOL _pendingSpareNav;
+  NSMutableSet<NSString*>* _preconnectedOrigins;
   BOOL _mediaPlaying;
   BOOL _capturing;
   BOOL _videoPiP;
@@ -4918,6 +4932,68 @@ class CookieKeys : public CefCookieVisitor {
     }
   } else {
     _pendingURL = [url copy];
+  }
+}
+
+- (void)navigateFromSpareToURL:(NSString*)url {
+  if (_client) {
+    _client->MarkSpareNavigation();
+  }
+  if (_browser) {
+    if (_client) {
+      _client->PrepareDocScript(_browser, url.UTF8String);
+    }
+    if (auto main = _browser->GetMainFrame()) {
+      main->LoadURL(url.UTF8String);
+    }
+  } else {
+    _pendingURL = [url copy];
+    _pendingSpareNav = YES;
+  }
+}
+
+- (void)preconnectURL:(NSString*)url {
+  if (!_browser || !url.length) {
+    return;
+  }
+  CefURLParts parts;
+  if (!CefParseURL(url.UTF8String, parts)) {
+    return;
+  }
+  std::string scheme = CefString(&parts.scheme).ToString();
+  std::string host = CefString(&parts.host).ToString();
+  if ((scheme != "http" && scheme != "https") || host.empty()) {
+    return;
+  }
+  std::string port = CefString(&parts.port).ToString();
+  std::string origin = scheme + "://" + host + (port.empty() ? "" : ":" + port);
+  NSString* key = @(origin.c_str());
+  if (!_preconnectedOrigins) {
+    _preconnectedOrigins = [NSMutableSet set];
+  }
+  if ([_preconnectedOrigins containsObject:key]) {
+    return;
+  }
+  if (_preconnectedOrigins.count >= 16) {
+    [_preconnectedOrigins removeAllObjects];
+  }
+  [_preconnectedOrigins addObject:key];
+  NSData* json = [NSJSONSerialization dataWithJSONObject:@[ key ]
+                                                 options:0
+                                                   error:nil];
+  if (!json) {
+    return;
+  }
+  NSString* arr = [[NSString alloc] initWithData:json
+                                        encoding:NSUTF8StringEncoding];
+  NSString* js = [NSString
+      stringWithFormat:
+          @"(function(){var o=%@[0],p=document.head||document.documentElement;"
+          @"if(!p)return;var l=document.createElement('link');"
+          @"l.rel='preconnect';l.href=o;p.appendChild(l);})();",
+          arr];
+  if (auto main = _browser->GetMainFrame()) {
+    main->ExecuteJavaScript(js.UTF8String, "", 0);
   }
 }
 
@@ -5799,8 +5875,15 @@ class CookieKeys : public CefCookieVisitor {
     _browser->GetHost()->CloseBrowser(true);
     [self scheduleCloseFallback];
   } else if (_pendingURL) {
-    [self loadURL:_pendingURL];
+    NSString* pendingURL = _pendingURL;
+    BOOL spare = _pendingSpareNav;
     _pendingURL = nil;
+    _pendingSpareNav = NO;
+    if (spare) {
+      [self navigateFromSpareToURL:pendingURL];
+    } else {
+      [self loadURL:pendingURL];
+    }
   }
 }
 

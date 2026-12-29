@@ -212,9 +212,9 @@ final class SpacePageView: FlippedView, NSTableViewDataSource, NSTableViewDelega
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { rows[row].height }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        let view = tableView.makeView(withIdentifier: SidebarRowView.identifier, owner: nil) as? SidebarRowView
-            ?? SidebarRowView()
+        let view = tableView.makeView(withIdentifier: SidebarRowView.identifier, owner: nil) as? SidebarRowView ?? SidebarRowView()
         view.identifier = SidebarRowView.identifier
+        view.onHoverWarm = { [weak store] id, on in store?.warmer.hoverTab(id, hovering: on) }
         view.configure(rows[row])
         return view
     }
@@ -439,7 +439,9 @@ final class SidebarRowView: NSTableRowView {
     private let fill = FillLayer()
     private var hovering = false
     private var area: NSTrackingArea?
+    var onHoverWarm: ((UInt64?, Bool) -> Void)?
     fileprivate private(set) var row: SidebarRow = .newTab
+    var sleepingTabID: UInt64? { row.tabData.flatMap { $0.active ? nil : $0.tab.id } }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -482,6 +484,7 @@ final class SidebarRowView: NSTableRowView {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        if hovering { onHoverWarm?(nil, false) }
         hovering = false
     }
 
@@ -493,6 +496,7 @@ final class SidebarRowView: NSTableRowView {
     private func setHovering(_ value: Bool) {
         guard value != hovering else { return }
         hovering = value
+        onHoverWarm?(sleepingTabID, value)
         FillLayer.animated(Motion.quick) { updateLayer() }
         (subviews.first as? HoverAware)?.setHovering(value)
     }
@@ -506,11 +510,6 @@ final class SidebarRowView: NSTableRowView {
 
     override func drawSelection(in dirtyRect: NSRect) {}
     override var isEmphasized: Bool { get { false } set {} }
-}
-
-@MainActor
-protocol HoverAware: AnyObject {
-    func setHovering(_ hovering: Bool)
 }
 
 final class TabCellView: NSTableCellView, HoverAware {

@@ -131,6 +131,7 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
 
     func dismiss(_ completion: @escaping @MainActor () -> Void) {
         dismissing = true
+        store.warmer.cancelPreconnect()
         guard !Motion.reduced, let layer = card.layer else {
             completion()
             return
@@ -211,6 +212,7 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         table.reloadData()
         resizeAnimated = true
         needsLayout = true
+        store.warmer.preconnectTop(items.first)
     }
 
     private func makeSections() -> [(String?, [Item])] {
@@ -300,7 +302,7 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
         case .search(let query):
             cell.set(symbol: "magnifyingglass", title: "Search for “\(query)”", chip: "Search")
         case .page(let page):
-            let address = Self.address(page.url)
+            let address = Self.displayAddress(page.url)
             cell.set(symbol: "clock", title: page.title.isEmpty ? address : page.title, subtitle: address)
         case .tab(let tab):
             cell.set(image: FaviconCache.shared.image(for: tab), title: tab.displayTitle, subtitle: tab.host,
@@ -315,12 +317,6 @@ final class CommandBarView: NSView, NSTextFieldDelegate, NSTableViewDataSource, 
             cell.set(image: FaviconCache.shared.image(for: tab), title: tab.displayTitle, subtitle: tab.host,
                      chip: "Reopen", dimImage: true)
         }
-    }
-
-    private static func address(_ url: String) -> String {
-        var s = url
-        for prefix in ["https://", "http://", "www."] where s.hasPrefix(prefix) { s.removeFirst(prefix.count) }
-        return s.hasSuffix("/") ? String(s.dropLast()) : s
     }
 
     private func moveSelection(_ offset: Int) {
