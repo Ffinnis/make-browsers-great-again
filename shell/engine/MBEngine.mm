@@ -1333,21 +1333,19 @@ class BrowserApp : public CefApp, public CefBrowserProcessHandler {
                        "ReclaimPrepaintTilesWhenIdle,ReclaimOldPrepaintTiles");
     AppendToListSwitch(command_line, "enable-features",
                        "NetworkServiceInProcess2");
+    AppendToListSwitch(command_line, "enable-blink-features",
+                       "MediaSourceExtensionsForWebCodecs");
     AppendToListSwitch(
         command_line, "enable-features",
         "ThrottleUnimportantFrameTimers,ThrottleUnimportantFrameRate,"
         "ThrottleRepeatedNoDamageFrames,AlignWakeUps,TimerSlackMac,"
         "InvisibleSVGAnimationThrottling,V8SingleThreadedGCInBackground,"
         "RestrictThreadPoolInBackground,"
-        "IsolatesPriorityBestEffortWhenHidden,OnBeginFrameThrottleVideo,"
+        "IsolatesPriorityBestEffortWhenHidden,"
         "SingleVideoFrameRateThrottling,VideoToolboxCompressedPixelFormats,"
-        "VideoDecodeBatching,VSyncDecoding,"
-        "VSyncAlignedPresentationForScrolling,CADisplayLinkInBrowser,"
-        "CADisplayLinkInGpu,ThrottleFullscreenVideoActiveTab,"
-        "ClearVideoFrameResourcesInBackground,"
-        "ClearCanvasResourcesInBackground,Canvas2DHibernation,"
-        "HideDelegatedFrameHostMac,SuspendMediaForFrozenFrames,"
-        "OptimizedRealtimeThreadingMac,AudioOutputControllerRequestBeforeRead,"
+        "CADisplayLinkInBrowser,ClearCanvasResourcesInBackground,"
+        "Canvas2DHibernation,HideDelegatedFrameHostMac,"
+        "AudioOutputControllerRequestBeforeRead,"
         "SkiaGraphiteUsePersistentCache,BatterySaverModeAlignWakeUps");
     AppendDefaultSwitch(command_line, "disk-cache-size", "536870912");
     AppendDefaultSwitch(command_line, "disable-component-update");

@@ -262,6 +262,13 @@ impl Progressive {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum VideoMode {
+    #[default]
+    Embedded,
+    External,
+}
+
 #[derive(Default)]
 pub struct Converter {
     progressive: bool,
@@ -294,6 +301,8 @@ pub struct Converter {
     finishing: Option<usize>,
     pub output_range: Option<(f64, f64)>,
     pub natural_out: Option<Natural>,
+    pub duration_secs: Option<f64>,
+    video_mode: VideoMode,
     seek: Seek,
     pub need: Option<u64>,
 }
@@ -417,6 +426,29 @@ impl Converter {
         self.streams.iter().find(|s| s.track.is_video()).and_then(|s| s.track.natural())
     }
 
+    pub fn video_size(&self) -> Option<(u16, u16)> {
+        self.streams.iter().find(|s| s.track.is_video()).and_then(|s| s.track.size())
+    }
+
+    pub fn video_edit_us(&self) -> f64 {
+        self.streams
+            .iter()
+            .find(|s| s.track.is_video())
+            .map_or(0.0, |s| micros(s.track.edit_offset, s.track.timescale) as f64)
+    }
+
+    pub fn video_rotated(&self) -> bool {
+        self.streams.iter().find(|s| s.track.is_video()).is_some_and(|s| s.track.rotated)
+    }
+
+    pub fn set_video_external(&mut self, enabled: bool) {
+        self.video_mode = if enabled { VideoMode::External } else { VideoMode::Embedded };
+    }
+
+    pub fn video_external(&self) -> bool {
+        self.video_mode == VideoMode::External
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
         if !self.wants_input() {
             return;
@@ -534,6 +566,13 @@ impl Converter {
             v.frames.clear();
             v.encoding.clear();
             v.last_kept = None;
+        }
+    }
+
+    pub fn passthrough_done(&mut self, track: u32) {
+        if let Some(v) = self.video.get_mut(&track) {
+            v.frames.clear();
+            v.encoding.clear();
         }
     }
 
@@ -768,10 +807,16 @@ impl Converter {
     }
 
     fn write_init(&mut self, held: bool) -> Result<()> {
+        let external = self.video_external();
+        if !self.streams.iter().any(|s| !external || !s.track.is_video()) {
+            self.pending_ftyp = None;
+            return Ok(());
+        }
         if let Some(ftyp) = self.pending_ftyp.take() {
             self.emit(held, &ftyp, true);
         }
-        let tracks: Vec<&Track> = self.streams.iter().map(|s| &s.track).collect();
+        let tracks: Vec<&Track> =
+            self.streams.iter().map(|s| &s.track).filter(|t| !external || !t.is_video()).collect();
         let video = &self.video;
         let moov =
             init::write_moov(&self.moov, &tracks, self.moov_progressive, &|id| video.get(&id).and_then(|v| v.size))?;
@@ -1173,6 +1218,7 @@ impl Converter {
             .zip(&tables)
             .map(|(t, s)| s.samples.last().map_or(0.0, |s| s.end_time() / f64::from(t.timescale)))
             .fold(0.0, f64::max);
+        self.duration_secs = (end > 0.0 && end.is_finite()).then_some(end);
         let video = tracks.iter().zip(&tables).find(|(t, _)| t.is_video()).map(|(t, s)| (&s.samples[..], t.timescale));
         let cuts = Cuts::new(video, end);
         let mut ftyp = Writer::new();
@@ -1181,9 +1227,18 @@ impl Converter {
         ftyp.u32(0);
         ftyp.bytes(b"iso6mp41");
         ftyp.end();
-        self.emit(false, &ftyp.buf, true);
         self.out_ftyp = ftyp.buf;
         self.mime = init::mime(&tracks);
+        let has_video = tracks.iter().any(Track::is_video);
+        let rotated = tracks.iter().any(|t| t.is_video() && t.rotated);
+        if self.video_external() && (!has_video || rotated) {
+            self.set_video_external(false);
+        }
+        let has_audio = tracks.iter().any(|t| !t.is_video());
+        if !self.video_external() || has_audio {
+            let ftyp_bytes = self.out_ftyp.clone();
+            self.emit(false, &ftyp_bytes, true);
+        }
         self.streams = tracks.into_iter().map(Stream::new).collect();
         self.moov = moov;
         self.moov_progressive = true;

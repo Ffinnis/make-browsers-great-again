@@ -109,15 +109,20 @@ class HelperApp : public CefApp, public CefRenderProcessHandler {
     }
     if (name == "mbga.powerState" && args && args->GetSize() >= 1) {
       low_power_ = args->GetBool(0);
-      CefRefPtr<CefFrame> main = browser ? browser->GetMainFrame() : nullptr;
-      if (main) {
+      if (browser) {
         std::string flag = low_power_ ? "true" : "false";
         std::string js =
             "window.__mbgaLowPower=" + flag +
             ";window.dispatchEvent(new CustomEvent('__mbga_power',{detail:{"
             "lowPower:" +
             flag + "}}));";
-        main->ExecuteJavaScript(js, "", 0);
+        std::vector<CefString> ids;
+        browser->GetFrameIdentifiers(ids);
+        for (const CefString& id : ids) {
+          if (CefRefPtr<CefFrame> target = browser->GetFrameByIdentifier(id)) {
+            target->ExecuteJavaScript(js, "", 0);
+          }
+        }
       }
       return true;
     }

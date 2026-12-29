@@ -157,6 +157,14 @@ pub unsafe extern "C" fn mm_flushed(h: *mut Converter, track: u32) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn mm_passthrough_done(h: *mut Converter, track: u32) {
+    // SAFETY: JS passes the live handle `mm_create` gave it.
+    if let Some(c) = unsafe { conv(h) } {
+        c.passthrough_done(track);
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn mm_restart(h: *mut Converter) {
     // SAFETY: JS passes the live handle `mm_create` gave it.
     if let Some(c) = unsafe { conv(h) } {
@@ -391,4 +399,48 @@ pub unsafe extern "C" fn mm_init_len(h: *mut Converter) -> usize {
 pub unsafe extern "C" fn mm_init_generation(h: *mut Converter) -> u32 {
     // SAFETY: JS passes the live handle `mm_create` gave it.
     unsafe { conv(h) }.map_or(0, |c| c.init_generation)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mm_video_width(h: *mut Converter) -> u32 {
+    // SAFETY: JS passes the live handle `mm_create` gave it.
+    unsafe { conv(h) }.and_then(|c| c.video_size()).map_or(0, |(w, _)| u32::from(w))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mm_video_height(h: *mut Converter) -> u32 {
+    // SAFETY: JS passes the live handle `mm_create` gave it.
+    unsafe { conv(h) }.and_then(|c| c.video_size()).map_or(0, |(_, h)| u32::from(h))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mm_video_edit_us(h: *mut Converter) -> f64 {
+    // SAFETY: JS passes the live handle `mm_create` gave it.
+    unsafe { conv(h) }.map_or(0.0, |c| c.video_edit_us())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mm_video_rotated(h: *mut Converter) -> u32 {
+    // SAFETY: JS passes the live handle `mm_create` gave it.
+    unsafe { conv(h) }.map_or(0, |c| u32::from(c.video_rotated()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mm_duration(h: *mut Converter) -> f64 {
+    // SAFETY: JS passes the live handle `mm_create` gave it.
+    unsafe { conv(h) }.and_then(|c| c.duration_secs).unwrap_or(f64::NAN)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mm_set_video_external(h: *mut Converter, enabled: u32) {
+    // SAFETY: JS passes the live handle `mm_create` gave it.
+    if let Some(c) = unsafe { conv(h) } {
+        c.set_video_external(enabled != 0);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mm_video_external(h: *mut Converter) -> u32 {
+    // SAFETY: JS passes the live handle `mm_create` gave it.
+    unsafe { conv(h) }.map_or(0, |c| u32::from(c.video_external()))
 }

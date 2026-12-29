@@ -30,6 +30,13 @@
   var getDescriptor = Object.getOwnPropertyDescriptor;
   var nativeGetAttribute = G.Element ? G.Element.prototype.getAttribute : null;
   var SB = G.SourceBuffer.prototype;
+  var nativeAppendEncodedChunks = SB.appendEncodedChunks;
+  if (nativeAppendEncodedChunks) {
+    try {
+      delete SB.appendEncodedChunks;
+    } catch (e) {}
+  }
+  var hasWebCodecsMSE = typeof nativeAppendEncodedChunks === 'function' && typeof G.EncodedVideoChunk === 'function';
   var VP9 = 'vp09.00.41.08';
   var FLAC = 'flac';
   var LOOKAHEAD = 20;
@@ -168,7 +175,36 @@
     return nativeIsTypeSupported.call(MS, type);
   }
 
+  function isVideoOnlyAvc(type) {
+    var t = parse(type);
+    return !!t && t.container === 'video/mp4' && t.codecs.length === 1 && isAvc(t.codecs[0]);
+  }
+
+  function avcCodecOf(type) {
+    var t = parse(type);
+    var c = t && t.codecs[0];
+    return c && /^avc[13]\.[0-9a-f]{6}$/i.test(c) ? 'avc1.' + c.slice(5).toLowerCase() : 'avc1.640028';
+  }
+
+  function audioMimeOf(mime) {
+    if (!mime) {
+      return null;
+    }
+    if (mime.indexOf('flac') >= 0) {
+      return 'audio/mp4; codecs="flac"';
+    }
+    if (mime.indexOf('opus') >= 0) {
+      return 'audio/mp4; codecs="opus"';
+    }
+    return null;
+  }
+
   var hwVideo = G.__mbgaHwVideo || null;
+  if (hwVideo) {
+    try {
+      delete G.__mbgaHwVideo;
+    } catch (e) {}
+  }
   var youtube = /^https?:\/\/(?:[\w-]+\.)*youtube(?:-nocookie)?\.com(?::\d+)?$/i.test(G.origin) &&
     nativeSupports('video/webm; codecs="vp9"');
   var preferVP9 = !!(hwVideo && hwVideo.vp9 && !hwVideo.av1 && nativeSupports('video/webm; codecs="vp9"'));
@@ -837,10 +873,8 @@
         return;
       }
       var conversion = conversions[data.sb];
-      if (conversion && (data.type === 'output' || data.type === 'error' || data.type === 'frame')) {
+      if (conversion && (data.type === 'output' || data.type === 'error')) {
         conversion.reply(data);
-      } else if (data.type === 'frame' && data.frame) {
-        data.frame.close();
       }
     };
     worker.onerror = function (event) {
@@ -931,6 +965,15 @@
   var seer = null;
   var onBattery = false;
   var lowPower = !!G.__mbgaLowPower;
+  if (isWindow) {
+    G.addEventListener('__mbga_power', function (event) {
+      var next = !!(event && event.detail && event.detail.lowPower);
+      if (next !== lowPower) {
+        lowPower = next;
+        reportAll();
+      }
+    });
+  }
   var batteryAsked = false;
   var pageHidden = false;
   var pageAsked = false;
@@ -1191,13 +1234,6 @@
       }
     };
     document.addEventListener('visibilitychange', update);
-    G.addEventListener('__mbga_power', function (event) {
-      var next = !!(event && event.detail && event.detail.lowPower);
-      if (next !== lowPower) {
-        lowPower = next;
-        reportAll();
-      }
-    });
     update();
   }
 
@@ -1271,7 +1307,7 @@
     }
     var slow = !entry.pip && (!entry.visible || pageHidden || visible[0] < TINY[0] || visible[1] < TINY[1] ||
                               (constrained && visible[1] < SMALL));
-    var fps = slow ? SLOW_FPS : (lowPower && !entry.pip ? 24 : 0);
+    var fps = slow ? SLOW_FPS : (lowPower && !entry.pip ? 30 : 0);
     return { width: width, height: height, fps: fps };
   }
 
@@ -1690,14 +1726,20 @@
   native.addSourceBuffer = hook(MS.prototype, 'addSourceBuffer', function (original) {
     return function (self, args) {
       var type = args[0];
+      if (typeof type === 'object' && type !== null) {
+        throw new TypeError('Failed to execute \'addSourceBuffer\' on \'MediaSource\': The type provided is empty.');
+      }
       if (!convertible(type)) {
         var plain = original.apply(self, args);
         owners.set(plain, self);
         return plain;
       }
-      var sb = original.call(self, mapType(type));
+      var wc = hasWebCodecsMSE && isVideoOnlyAvc(type);
+      var sb = wc
+        ? original.call(self, { videoConfig: { codec: avcCodecOf(type), codedWidth: 640, codedHeight: 360 } })
+        : original.call(self, mapType(type));
       owners.set(sb, self);
-      adopt(self, sb, type);
+      adopt(self, sb, type, wc);
       return sb;
     };
   });
@@ -1714,7 +1756,7 @@
         if (!st) {
           var ms = owners.get(self);
           if (ms) {
-            adopt(ms, self, type);
+            adopt(ms, self, type, false);
           }
         } else if (!st.dead) {
           resume(st, type);
@@ -1723,6 +1765,18 @@
       }
       if (updating(st)) {
         throw invalidState('changeType');
+      }
+      if (st.wc) {
+        if (convertible(type) && isVideoOnlyAvc(type)) {
+          reopen(st);
+          st.size = null;
+          post({ type: 'open', sb: st.id, mime: type, webcodecs: true });
+          sizeFor(st);
+          pump(st);
+          return;
+        }
+        throw new DOMException('Failed to execute \'changeType\' on \'SourceBuffer\': Changing to the type ' +
+                               'provided (\'' + String(type) + '\') is not supported.', 'NotSupportedError');
       }
       var raw = !convertible(type);
       if (raw) {
@@ -1779,10 +1833,10 @@
     return values;
   }
 
-  function adopt(ms, sb, type) {
+  function adopt(ms, sb, type, wc) {
     installSourceBufferHooks();
     var st = {
-      ms: ms, sb: sb, id: 0, seq: 0, convert: true, dead: false, firing: 0,
+      ms: ms, sb: sb, id: 0, seq: 0, convert: true, dead: false, firing: 0, wc: !!wc,
       video: mapType(type).indexOf(VP9) >= 0, size: null, sizer: null,
       op: null, drain: null, chunks: [], current: null, reopening: false, unwatch: null,
       removing: false, queuedRemove: null, quota: 0, carry: false, retry: 0, reach: 0,
@@ -1811,7 +1865,7 @@
         guard(st, event);
       });
     });
-    post({ type: 'open', sb: st.id, mime: type });
+    post({ type: 'open', sb: st.id, mime: type, webcodecs: !!wc });
     sizeFor(st);
   }
 
@@ -2001,6 +2055,9 @@
     if (st.dead) {
       return;
     }
+    if (st.current && st.current.encoded) {
+      return;
+    }
     if (event.type === 'error') {
       if (st.current) {
         st.current.failed = true;
@@ -2055,7 +2112,9 @@
       naturalFor(st, data.natural, (seq !== undefined && st.snaps.get(seq)) || snap);
     }
     takeHeld(st, data.held);
-    if (data.bytes && data.bytes.byteLength) {
+    if (data.chunks && data.chunks.length) {
+      st.chunks.push({ encoded: data.chunks, snap: snap, seq: mine ? op.seq : st.lastSeq, range: data.range || null });
+    } else if (data.bytes && data.bytes.byteLength) {
       st.chunks.push({ bytes: data.bytes, snap: snap, seq: mine ? op.seq : st.lastSeq, range: data.range || null });
     }
     if (mine) {
@@ -2080,12 +2139,19 @@
     }
     var groups = Array.isArray(held) ? held : held.byteLength ? [{ seq: st.lastSeq, bytes: held }] : [];
     groups.forEach(function (group) {
-      if (!group || !group.bytes || !group.bytes.byteLength) {
+      if (!group) {
+        return;
+      }
+      var hasEncoded = group.chunks && group.chunks.length;
+      var hasBytes = group.bytes && group.bytes.byteLength;
+      if (!hasEncoded && !hasBytes) {
         return;
       }
       var snap = st.snaps.get(group.seq) || st.last;
       if (!removed(st, group, snap)) {
-        st.chunks.push({ bytes: group.bytes, snap: snap, seq: group.seq, range: { start: group.start, end: group.end } });
+        st.chunks.push(hasEncoded
+          ? { encoded: group.chunks, snap: snap, seq: group.seq, range: { start: group.start, end: group.end } }
+          : { bytes: group.bytes, snap: snap, seq: group.seq, range: { start: group.start, end: group.end } });
       }
     });
   }
@@ -2104,7 +2170,7 @@
   function removeAgain(st, from, to) {
     var after = -1;
     st.chunks.forEach(function (chunk, i) {
-      if (chunk.bytes && overlaps(chunk, from, to)) {
+      if ((chunk.bytes || chunk.encoded) && overlaps(chunk, from, to)) {
         after = i;
       }
     });
@@ -2165,6 +2231,59 @@
     }
     if (st.chunks.length) {
       var chunk = st.chunks[0];
+      if (chunk.encoded) {
+        var list;
+        try {
+          apply(st, chunk.snap);
+          list = chunk.encoded.map(function (c) {
+            return new G.EncodedVideoChunk(c);
+          });
+        } catch (e) {
+          failAppend(st, e.message);
+          return;
+        }
+        st.chunks.shift();
+        st.current = chunk;
+        st.quota = 0;
+        clearTimer(st.retry);
+        st.retry = 0;
+        reached(st, chunk);
+        var promise;
+        try {
+          promise = nativeAppendEncodedChunks.call(st.sb, list);
+        } catch (e) {
+          st.current = null;
+          if (e.name === 'QuotaExceededError') {
+            st.chunks.unshift(chunk);
+            noRoom(st);
+          } else {
+            failAppend(st, e.message);
+          }
+          return;
+        }
+        promise.then(function () {
+          if (st.dead || st.current !== chunk) {
+            return;
+          }
+          st.current = null;
+          if (chunk.snap && chunk.snap.mode === 'sequence') {
+            chunk.snap.timestampOffset = native.timestampOffset.get.call(st.sb);
+          }
+          pump(st);
+        }, function (e) {
+          if (st.dead || st.current !== chunk) {
+            return;
+          }
+          st.current = null;
+          if (e && e.name === 'QuotaExceededError') {
+            st.chunks.unshift(chunk);
+            noRoom(st);
+          } else {
+            failAppend(st, (e && e.message) || 'the engine could not play the converted video');
+          }
+        });
+        return;
+      }
       try {
         apply(st, chunk.snap);
         native.appendBuffer.call(st.sb, chunk.bytes);
@@ -2762,13 +2881,10 @@
       };
     });
 
-    element.srcObject = hookAccessor(proto, 'srcObject', null, function (original) {
+    hookAccessor(proto, 'srcObject', null, function (original) {
       return function (self, value) {
         if (anyJob) {
-          var job = jobs.get(self);
-          if (job && (!job.directObj || value !== job.directObj)) {
-            cancel(job);
-          }
+          cancel(jobs.get(self));
         }
         if (Handle && value instanceof Handle) {
           showHandle(self, value);
@@ -2918,9 +3034,6 @@
 
     function stillOurs(job) {
       var el = job.el;
-      if (job.directObj) {
-        return el.srcObject === job.directObj;
-      }
       if (el.srcObject) {
         return false;
       }
@@ -2947,30 +3060,6 @@
       return null;
     }
 
-    function closeDirect(job) {
-      var ds = job.directStream;
-      if (!ds) {
-        return;
-      }
-      job.directStream = null;
-      job.directObj = null;
-      clearTimer(ds.timer);
-      ds.timer = 0;
-      if (ds.observer) {
-        ds.observer.disconnect();
-        ds.observer = null;
-      }
-      while (ds.queue.length) {
-        ds.queue.shift().frame.close();
-      }
-      try {
-        ds.writer.close();
-      } catch (e) {}
-      try {
-        ds.gen.stop();
-      } catch (e) {}
-    }
-
     function cancel(job) {
       if (!job || job.done) {
         return;
@@ -2983,7 +3072,6 @@
       if (job.fetch) {
         job.fetch.abort();
       }
-      closeDirect(job);
       unregister(job.id, job);
       if (job.unwatch) {
         job.unwatch();
@@ -2993,7 +3081,10 @@
         clearNatural(job.el);
       }
       job.out = [];
+      job.vout = [];
       job.sb = null;
+      job.vsb = null;
+      job.vbusy = false;
       job.resolve(false);
     }
 
@@ -3033,12 +3124,11 @@
       var job = {
         el: el, url: url, src: element.src.get.call(el), attribute: nativeGetAttribute.call(el, 'src'),
         source: source, time: el.currentTime, rate: el.playbackRate, abort: new AbortController(),
-        fetch: null, id: 0, sent: 0, received: 0, out: [], ms: null, sb: null, blob: null, read: false,
-        drained: false, failed: false, done: false, swapped: false, wake: null, mime: null,
-        ready: null, resolve: null, size: null, natural: null, opened: false, reached: 0, windowStart: 0,
-        offset: 0, ranges: null, unwatch: null, keepalive: 0,
-        direct: typeof G.MediaStreamTrackGenerator === 'function' && el instanceof Video && !el.controls,
-        directStream: null, directObj: null, hasAudio: false, directTime: 0,
+        fetch: null, id: 0, sent: 0, received: 0, out: [], vout: [], ms: null, sb: null, vsb: null,
+        vbusy: false, wc: false, wcConfig: null, audioMime: null, duration: NaN,
+        blob: null, read: false, drained: false, failed: false, done: false, swapped: false, wake: null,
+        mime: null, ready: null, resolve: null, size: null, natural: null, opened: false, reached: 0,
+        windowStart: 0, offset: 0, ranges: null, unwatch: null, keepalive: 0,
       };
       job.ready = new Promise(function (resolve) {
         job.resolve = resolve;
@@ -3055,7 +3145,7 @@
         job.size = size;
         sendJobSize(job);
       });
-      startStream(job, 0, true);
+      startStream(job, 0);
     }
 
     function sendJobSize(job) {
@@ -3068,170 +3158,22 @@
       post({ type: 'size', sb: job.id, width: size.width, height: size.height, fps: size.fps || 0 });
     }
 
-    function startStream(job, start, allowDirect) {
+    function startStream(job, start) {
       if (job.id) {
         unregister(job.id, job);
       }
       job.sent = 0;
       job.received = 0;
       job.out = [];
+      job.vout = [];
       job.read = false;
       job.drained = false;
       job.sentSize = null;
       var id = job.id = register(job, streamReply, streamFailed);
-      var useDirect = allowDirect !== false && job.direct && !job.el.controls;
-      post({ type: 'open', sb: id, mime: 'progressive', start: start, direct: useDirect, muted: job.el.muted });
+      var useWc = hasWebCodecsMSE && job.el instanceof Video && (!job.ms || job.wc);
+      post({ type: 'open', sb: id, mime: 'progressive', start: start, webcodecs: useWc });
       sendJobSize(job);
       download(job, id, 0);
-    }
-
-    function attachDirect(job, first) {
-      if (!stillOurs(job)) {
-        cancel(job);
-        return false;
-      }
-      var el = job.el;
-      var signal = job.abort.signal;
-      var wantPlay = el.autoplay || !el.paused;
-      var gen = new G.MediaStreamTrackGenerator({ kind: 'video' });
-      var writer = gen.writable.getWriter();
-      var stream = new MediaStream([gen]);
-      var ds = {
-        gen: gen, writer: writer, queue: [], timer: 0, baseTs: first.ts, baseNow: 0,
-        currentTime: first.ts, shown: false, writing: false, ended: false, visible: true,
-        observer: null, sinkReady: false,
-      };
-      job.directStream = ds;
-      job.directObj = stream;
-      job.swapped = true;
-      var resume = function () {
-        ds.baseNow = performance.now();
-        ds.baseTs = ds.currentTime;
-        pumpDirect(job);
-      };
-      el.addEventListener('play', resume, { signal: signal });
-      el.addEventListener('playing', resume, { signal: signal });
-      el.addEventListener('ratechange', resume, { signal: signal });
-      el.addEventListener('pause', function () {
-        clearTimer(ds.timer);
-        ds.timer = 0;
-      }, { signal: signal });
-      el.addEventListener('volumechange', function () {
-        if (!el.muted && job.hasAudio && !job.done) {
-          var at = ds.currentTime;
-          closeDirect(job);
-          job.direct = false;
-          element.srcObject.set.call(el, null);
-          startStream(job, at, false);
-        }
-      }, { signal: signal });
-      document.addEventListener('visibilitychange', function () {
-        if (!document.hidden) {
-          resume();
-        } else {
-          clearTimer(ds.timer);
-          ds.timer = 0;
-        }
-      }, { signal: signal });
-      if (G.IntersectionObserver) {
-        ds.observer = new IntersectionObserver(function (entries) {
-          var vis = entries.some(function (e) { return e.isIntersecting; });
-          if (vis !== ds.visible) {
-            ds.visible = vis;
-            if (vis) {
-              resume();
-            } else {
-              clearTimer(ds.timer);
-              ds.timer = 0;
-            }
-          }
-        }, { rootMargin: NEAR });
-        ds.observer.observe(el);
-      }
-      element.srcObject.set.call(el, stream);
-      if (wantPlay) {
-        var playPromise = el.play();
-        if (playPromise && typeof playPromise.catch === 'function') {
-          playPromise.catch(function () {});
-        }
-      }
-      setTimer(function () {
-        if (job.done || job.directStream !== ds) {
-          return;
-        }
-        ds.sinkReady = true;
-        pumpDirect(job);
-      }, 30);
-      job.resolve(true);
-      return true;
-    }
-
-    function pumpDirect(job) {
-      var ds = job.directStream;
-      if (job.done || !ds || ds.writing || !ds.sinkReady) {
-        return;
-      }
-      if (!ds.queue.length) {
-        if (job.read && job.received >= job.sent) {
-          if (!job.drained) {
-            job.drained = true;
-            post({ type: 'drain', sb: job.id, seq: ++job.sent });
-            return;
-          }
-          if (job.el.loop && !job.el.paused && ds.visible && !document.hidden) {
-            ds.ended = false;
-            ds.shown = false;
-            startStream(job, 0, true);
-          } else if (!ds.ended) {
-            ds.ended = true;
-            job.el.dispatchEvent(new NativeEvent('ended'));
-          }
-        }
-        return;
-      }
-      var needFirstFrame = !ds.shown || job.el.readyState < 2;
-      if (!needFirstFrame && (job.el.paused || !ds.visible || document.hidden)) {
-        return;
-      }
-      var item = ds.queue[0];
-      if (!ds.shown) {
-        ds.baseNow = performance.now();
-        ds.baseTs = item.ts;
-      } else if (!needFirstFrame) {
-        var rate = job.el.playbackRate > 0 ? job.el.playbackRate : 1;
-        var target = ds.baseNow + ((item.ts - ds.baseTs) / rate) * 1000;
-        var delay = target - performance.now();
-        if (delay > 2) {
-          clearTimer(ds.timer);
-          ds.timer = setTimer(function () {
-            ds.timer = 0;
-            pumpDirect(job);
-          }, Math.min(delay, 250));
-          return;
-        }
-        if (delay < -120) {
-          ds.baseNow = performance.now();
-          ds.baseTs = item.ts;
-        }
-      }
-      ds.queue.shift();
-      ds.writing = true;
-      ds.shown = true;
-      ds.currentTime = item.ts;
-      job.directTime = item.ts;
-      var id = job.id;
-      ds.writer.write(item.frame).then(function () {
-        item.frame.close();
-        if (job.id === id) {
-          post({ type: 'ack', sb: id });
-        }
-        ds.writing = false;
-        wake(job);
-        pumpDirect(job);
-      }, function () {
-        item.frame.close();
-        ds.writing = false;
-      });
     }
 
     function streamFailed(job, message, id) {
@@ -3243,18 +3185,6 @@
 
     function streamReply(job, data, id) {
       if (job.id !== id || job.done) {
-        if (data.type === 'frame' && data.frame) {
-          data.frame.close();
-        }
-        return;
-      }
-      if (data.type === 'frame') {
-        if (!job.directStream && !attachDirect(job, data)) {
-          data.frame.close();
-          return;
-        }
-        job.directStream.queue.push({ frame: data.frame, ts: data.ts, dur: data.dur });
-        pumpDirect(job);
         return;
       }
       if (data.type === 'error') {
@@ -3264,25 +3194,33 @@
       }
       job.received++;
       job.mime = data.mime || job.mime;
-      if (data.hasAudio) {
-        job.hasAudio = true;
-      }
-      if (data.direct) {
-        if (typeof data.need === 'number' && data.need >= 0 && data.need !== job.offset) {
-          download(job, id, data.need);
+      if (data.wc) {
+        job.wc = true;
+        if (data.wcConfig) {
+          job.wcConfig = data.wcConfig;
         }
-        pumpDirect(job);
-        wake(job);
-        return;
-      }
-      var held = Array.isArray(data.held) ? data.held.map(function (group) {
-        return group && group.bytes;
-      }) : [data.held];
-      held.concat([data.bytes]).forEach(function (bytes) {
-        if (bytes && bytes.byteLength) {
-          job.out.push(bytes);
+        if (typeof data.duration === 'number' && isFinite(data.duration) && data.duration > 0) {
+          job.duration = data.duration;
         }
-      });
+        job.audioMime = audioMimeOf(job.mime);
+      }
+      if (Array.isArray(data.held)) {
+        data.held.forEach(function (group) {
+          if (group && group.chunks && group.chunks.length) {
+            job.vout.push(group.chunks);
+          } else if (group && group.bytes && group.bytes.byteLength) {
+            job.out.push(group.bytes);
+          }
+        });
+      } else if (data.held && data.held.byteLength) {
+        job.out.push(data.held);
+      }
+      if (data.chunks && data.chunks.length) {
+        job.vout.push(data.chunks);
+      }
+      if (data.bytes && data.bytes.byteLength) {
+        job.out.push(data.bytes);
+      }
       if (data.natural) {
         job.natural = data.natural;
         if (job.opened) {
@@ -3292,7 +3230,7 @@
       if (typeof data.need === 'number' && data.need >= 0 && data.need !== job.offset) {
         download(job, id, data.need);
       }
-      if (!job.ms && job.out.length) {
+      if (!job.ms && (job.out.length || job.vout.length || (job.wc && job.wcConfig))) {
         attach(job);
       }
       feed(job);
@@ -3345,11 +3283,7 @@
             }
             if (chunk.done) {
               job.read = true;
-              if (job.directStream) {
-                pumpDirect(job);
-              } else {
-                feed(job);
-              }
+              feed(job);
               return;
             }
             var view = chunk.value;
@@ -3377,20 +3311,8 @@
 
     function room(job) {
       return new Promise(function check(resolve) {
-        if (job.directStream) {
-          if (job.done || (job.sent - job.received < 2 && job.directStream.queue.length < 4)) {
-            resolve();
-            return;
-          }
-          job.wake = function () {
-            job.wake = null;
-            check(resolve);
-          };
-          keepAlive(job);
-          return;
-        }
         var buffered = 0;
-        var sb = job.sb;
+        var sb = job.vsb || job.sb;
         if (sb && !job.done) {
           var ranges = sb.buffered;
           var time = job.el.currentTime;
@@ -3401,7 +3323,7 @@
           }
         }
         var lookahead = capped(job.el) ? LOOKAHEAD_SHORT : LOOKAHEAD;
-        if (job.done || (job.sent - job.received < 2 && job.out.length < 4 && buffered < lookahead)) {
+        if (job.done || (job.sent - job.received < 2 && job.out.length < 4 && job.vout.length < 4 && buffered < lookahead)) {
           resolve();
           return;
         }
@@ -3440,7 +3362,7 @@
     }
 
     function seeked(job) {
-      var sb = job.sb;
+      var sb = job.vsb || job.sb;
       if (!sb || job.done) {
         return;
       }
@@ -3455,12 +3377,12 @@
         return;
       }
       job.reached = time;
-      startStream(job, time, false);
+      startStream(job, time);
     }
 
     function attach(job) {
-      var type = job.mime || convertedType(job.out[0]);
-      if (!type) {
+      var type = job.wc ? null : (job.mime || (job.out[0] && convertedType(job.out[0])));
+      if (!job.wc && !type) {
         giveUp(job);
         return;
       }
@@ -3479,7 +3401,20 @@
           return;
         }
         try {
-          job.sb = native.addSourceBuffer.call(ms, type);
+          if (job.wc) {
+            var cfg = job.wcConfig || { codec: 'avc1.640028', codedWidth: 640, codedHeight: 360 };
+            job.vsb = native.addSourceBuffer.call(ms, { videoConfig: cfg });
+            if (job.audioMime) {
+              job.sb = native.addSourceBuffer.call(ms, job.audioMime);
+            }
+            if (typeof job.duration === 'number' && isFinite(job.duration) && job.duration > 0) {
+              try {
+                ms.duration = job.duration;
+              } catch (e) {}
+            }
+          } else {
+            job.sb = native.addSourceBuffer.call(ms, type);
+          }
         } catch (e) {
           giveUp(job);
           return;
@@ -3488,14 +3423,16 @@
         if (job.natural) {
           addNatural(el, job.natural, job.natural.at);
         }
-        job.sb.addEventListener('updateend', function () {
-          var ranges = job.sb ? job.sb.buffered : null;
-          if (ranges && ranges.length) {
-            job.reached = Math.max(job.reached, ranges.end(ranges.length - 1));
-          }
-          feed(job);
-          wake(job);
-        }, { signal: signal });
+        if (job.sb) {
+          job.sb.addEventListener('updateend', function () {
+            var ranges = job.sb ? job.sb.buffered : null;
+            if (!job.vsb && ranges && ranges.length) {
+              job.reached = Math.max(job.reached, ranges.end(ranges.length - 1));
+            }
+            feed(job);
+            wake(job);
+          }, { signal: signal });
+        }
         feed(job);
       }, { once: true, signal: signal });
       ms.addEventListener('sourceclose', function () {
@@ -3526,11 +3463,66 @@
 
     function feed(job) {
       var sb = job.sb;
+      var vsb = job.vsb;
       var ms = job.ms;
-      if (!sb || job.done || ms.readyState === 'closed' || sb.updating) {
+      if ((!sb && !vsb) || job.done || ms.readyState === 'closed') {
         return;
       }
-      if (job.out.length) {
+      if (vsb && !job.vbusy && !vsb.updating && job.vout.length) {
+        var batch = job.vout.shift();
+        var list;
+        try {
+          if (vsb.appendWindowStart !== job.windowStart) {
+            vsb.appendWindowStart = job.windowStart;
+          }
+          list = batch.map(function (c) {
+            return new G.EncodedVideoChunk(c);
+          });
+        } catch (e) {
+          giveUp(job);
+          return;
+        }
+        job.vbusy = true;
+        var promise;
+        try {
+          promise = nativeAppendEncodedChunks.call(vsb, list);
+        } catch (e) {
+          job.vbusy = false;
+          if (e.name !== 'QuotaExceededError') {
+            giveUp(job);
+          } else if (job.el.currentTime > 10) {
+            job.vout.unshift(batch);
+            vsb.remove(0, job.el.currentTime - 5);
+          }
+          return;
+        }
+        promise.then(function () {
+          job.vbusy = false;
+          if (job.done) {
+            return;
+          }
+          var ranges = vsb.buffered;
+          if (ranges && ranges.length) {
+            job.reached = Math.max(job.reached, ranges.end(ranges.length - 1));
+          }
+          feed(job);
+          wake(job);
+        }, function (e) {
+          job.vbusy = false;
+          if (job.done) {
+            return;
+          }
+          if (e && e.name === 'QuotaExceededError' && job.el.currentTime > 10) {
+            job.vout.unshift(batch);
+            try {
+              vsb.remove(0, job.el.currentTime - 5);
+            } catch (err) {}
+          } else {
+            giveUp(job);
+          }
+        });
+      }
+      if (sb && !sb.updating && job.out.length) {
         try {
           if (sb.appendWindowStart !== job.windowStart) {
             sb.appendWindowStart = job.windowStart;
@@ -3544,6 +3536,9 @@
             sb.remove(0, job.el.currentTime - 5);
           }
         }
+        return;
+      }
+      if (job.vout.length || job.out.length || job.vbusy || (vsb && vsb.updating) || (sb && sb.updating)) {
         return;
       }
       if (!job.read || job.received !== job.sent || ms.readyState !== 'open') {

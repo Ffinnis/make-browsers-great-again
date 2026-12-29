@@ -21,6 +21,7 @@ pub struct Track {
     pub codec: Codec,
     pub defaults: Defaults,
     pub edit_offset: i64,
+    pub rotated: bool,
     header_size: (f64, f64),
     entry: Vec<u8>,
     entry_kind: [u8; 4],
@@ -182,14 +183,21 @@ fn track_id(trak: &[u8]) -> Result<u32> {
     r.u32()
 }
 
-fn header_size(trak: &[u8]) -> Result<(f64, f64)> {
+fn header_size_and_rotation(trak: &[u8]) -> Result<((f64, f64), bool)> {
     let Some(tkhd) = child(trak, *b"tkhd")? else {
-        return Ok((0.0, 0.0));
+        return Ok(((0.0, 0.0), false));
     };
     let mut r = Reader::new(tkhd);
     let (version, _) = r.full_header()?;
-    r.skip(if version == 1 { 84 } else { 72 })?;
-    Ok((f64::from(r.u32()?) / 65536.0, f64::from(r.u32()?) / 65536.0))
+    r.skip(if version == 1 { 48 } else { 36 })?;
+    let m00 = r.u32()? as i32;
+    let m01 = r.u32()? as i32;
+    r.skip(4)?;
+    let m10 = r.u32()? as i32;
+    let m11 = r.u32()? as i32;
+    r.skip(16)?;
+    let rotated = !(m00 > 0 && m01 == 0 && m10 == 0 && m11 > 0);
+    Ok(((f64::from(r.u32()?) / 65536.0, f64::from(r.u32()?) / 65536.0), rotated))
 }
 
 fn edit_offset(trak: &[u8]) -> Result<i64> {
@@ -248,13 +256,15 @@ fn parse_trak(trak: &[u8]) -> Result<Track> {
     };
     let mut raw = Writer::new();
     raw.boxed(entry.kind, entry.body);
+    let (header_size, rotated) = header_size_and_rotation(trak).unwrap_or(((0.0, 0.0), false));
     Ok(Track {
         id,
         timescale,
         codec,
         defaults: Defaults::default(),
         edit_offset: edit_offset(trak).unwrap_or(0),
-        header_size: header_size(trak).unwrap_or((0.0, 0.0)),
+        rotated,
+        header_size,
         entry: raw.buf,
         entry_kind: entry.kind,
     })
