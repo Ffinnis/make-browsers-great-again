@@ -61,7 +61,10 @@ if !engineStarted {
 }
 
 MBEngine.setConvertsVideo(initialSnapshot.convertVideo)
-MainActor.assumeIsolated { DownloadCenter.start(core: core) }
+MainActor.assumeIsolated {
+    PowerState.start()
+    DownloadCenter.start(core: core)
+}
 
 let appDelegate = MainActor.assumeIsolated { AppDelegate(core: core, initialURLs: initialURLs) }
 app.delegate = appDelegate

@@ -70,6 +70,9 @@ class HelperApp : public CefApp, public CefRenderProcessHandler {
     state.convert_video = extra_info->GetBool("convert_video");
     state.doc_host = extra_info->GetString("doc_host").ToString();
     state.doc_script = extra_info->GetString("doc_script").ToString();
+    if (extra_info->HasKey("low_power")) {
+      low_power_ = extra_info->GetBool("low_power");
+    }
     if (extra_info->HasKey("media_shim")) {
       std::string shim = extra_info->GetString("media_shim").ToString();
       if (!shim.empty()) {
@@ -104,6 +107,20 @@ class HelperApp : public CefApp, public CefRenderProcessHandler {
       }
       return true;
     }
+    if (name == "mbga.powerState" && args && args->GetSize() >= 1) {
+      low_power_ = args->GetBool(0);
+      CefRefPtr<CefFrame> main = browser ? browser->GetMainFrame() : nullptr;
+      if (main) {
+        std::string flag = low_power_ ? "true" : "false";
+        std::string js =
+            "window.__mbgaLowPower=" + flag +
+            ";window.dispatchEvent(new CustomEvent('__mbga_power',{detail:{"
+            "lowPower:" +
+            flag + "}}));";
+        main->ExecuteJavaScript(js, "", 0);
+      }
+      return true;
+    }
     return false;
   }
 
@@ -131,6 +148,9 @@ class HelperApp : public CefApp, public CefRenderProcessHandler {
         EvalInContext(context, kMediaObserverScript);
       }
       if (state && state->convert_video && !media_shim_.empty()) {
+        if (low_power_) {
+          EvalInContext(context, "window.__mbgaLowPower=true;");
+        }
         EvalInContext(context, media_shim_);
       }
     }
@@ -151,6 +171,7 @@ class HelperApp : public CefApp, public CefRenderProcessHandler {
 
   std::map<int, BrowserState> browsers_;
   std::string media_shim_;
+  bool low_power_ = false;
 
   IMPLEMENT_REFCOUNTING(HelperApp);
 };

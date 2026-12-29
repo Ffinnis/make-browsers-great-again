@@ -128,7 +128,11 @@ impl AacToFlac {
             _ => false,
         };
         if !decoded || self.planes.len() != channels {
-            self.planes = vec![vec![0; FRAME]; channels];
+            self.planes.resize_with(channels, Vec::new);
+            for plane in &mut self.planes {
+                plane.clear();
+                plane.resize(FRAME, 0);
+            }
         }
         let samples = u128::from(self.config.rate) * dts.max(0) as u128 / u128::from(self.timescale.max(1));
         let frame = u64::try_from(samples / FRAME as u128).unwrap_or(u64::MAX);

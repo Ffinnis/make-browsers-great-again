@@ -150,7 +150,8 @@ target_compile_options(mbga PRIVATE
   "SHELL:-Xcc -fmodule-map-file=${CORE_GEN}/mbga_coreFFI.modulemap"
   "SHELL:-I ${CORE_GEN}")
 target_link_libraries(mbga PRIVATE
-  mbga_engine libcef_dll_wrapper "${CORE_LIB}" ${CEF_STANDARD_LIBS})
+  mbga_engine libcef_dll_wrapper "${CORE_LIB}" ${CEF_STANDARD_LIBS}
+  "-framework VideoToolbox" "-framework CoreMedia")
 
 add_executable(mbga_cli shell/cli/main.swift)
 set_target_properties(mbga_cli PROPERTIES OUTPUT_NAME "mbga-cli")

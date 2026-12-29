@@ -12,7 +12,8 @@ const VP9 = 'vp09.00.41.08';
 const tuned = self.mbgaTune || {};
 let tune = { ...tuned };
 const QUEUE = () => tune.queue || 4;
-const IDLE = () => tune.idle || 8;
+const IDLE = () => tune.idle || 4;
+const DIRECT_QUEUE = () => tune.directQueue || 6;
 const TIMEOUT = 20000;
 const BIG_MEMORY = () => tune.bigMemory || 64 << 20;
 const REST = () => tune.rest || 20000;
@@ -108,7 +109,20 @@ function dispatch(msg) {
     stream.rest();
     return;
   }
-  if (msg.type === 'close') streams.delete(msg.sb);
+  if (msg.type === 'ack') {
+    if (stream.inFlight > 0) stream.inFlight--;
+    for (const v of stream.video.values()) {
+      if (v.wake) v.wake();
+    }
+    return;
+  }
+  if (msg.type === 'close') {
+    streams.delete(msg.sb);
+    stream.directClosed = true;
+    for (const v of stream.video.values()) {
+      if (v.wake) v.wake();
+    }
+  }
   stream.queue = stream.queue
     .then(() => stream.handle(msg))
     .catch((e) => {
@@ -155,6 +169,12 @@ class Stream {
     this.sb = sb;
     this.queue = Promise.resolve();
     this.progressive = false;
+    this.direct = false;
+    this.directMuted = false;
+    this.directActive = false;
+    this.directClosed = false;
+    this.hasAudio = false;
+    this.inFlight = 0;
     this.startAt = 0;
     this.ex = null;
     this.h = 0;
@@ -172,6 +192,12 @@ class Stream {
       case 'open':
         this.close();
         this.progressive = msg.mime === 'progressive';
+        this.direct = this.progressive && !!msg.direct;
+        this.directMuted = this.direct && !!msg.muted;
+        this.directActive = false;
+        this.directClosed = false;
+        this.hasAudio = false;
+        this.inFlight = 0;
         this.startAt = this.progressive && msg.start > 0 ? msg.start : 0;
         this.init = null;
         this.initGeneration = 0;
@@ -245,11 +271,14 @@ class Stream {
   close() {
     clearTimeout(this.restTimer);
     this.restTimer = 0;
+    this.directClosed = true;
+    this.inFlight = 0;
     this.drop();
     this.closeCodecs();
   }
 
   closeCodecs() {
+    this.inFlight = 0;
     for (const v of this.video.values()) {
       for (const codec of [v.decoder, v.encoder]) {
         if (codec && codec.state !== 'closed') codec.close();
@@ -337,9 +366,21 @@ class Stream {
           transfer.push(bytes.buffer);
         }
       }
-      const bytes = this.copy(ex.mm_output_ptr(h), ex.mm_output_len(h));
-      out.bytes = bytes.buffer;
-      transfer.push(bytes.buffer);
+      const mime = this.string('mime');
+      if (mime !== this.mime) {
+        out.mime = this.mime = mime;
+      }
+      this.checkDirect(mime);
+      if (this.directActive) {
+        out.direct = true;
+        out.hasAudio = this.hasAudio;
+        out.bytes = new ArrayBuffer(0);
+        transfer.length = 0;
+      } else {
+        const bytes = this.copy(ex.mm_output_ptr(h), ex.mm_output_len(h));
+        out.bytes = bytes.buffer;
+        transfer.push(bytes.buffer);
+      }
       const start = ex.mm_output_start(h);
       if (Number.isFinite(start)) out.range = { start, end: ex.mm_output_end(h) };
       if (ex.mm_natural_width(h) > 0) {
@@ -353,10 +394,6 @@ class Stream {
       const need = ex.mm_need(h);
       if (need >= 0) out.need = need;
       ex.mm_output_clear(h);
-      const mime = this.string('mime');
-      if (mime !== this.mime) {
-        out.mime = this.mime = mime;
-      }
     }
     msg.replied = true;
     self.postMessage(out, transfer);
@@ -434,8 +471,15 @@ class Stream {
     this.init = this.copy(this.ex.mm_init_ptr(this.h), this.ex.mm_init_len(this.h));
   }
 
+  checkDirect(mime) {
+    if (!this.direct || this.directActive || !mime) return;
+    this.hasAudio = mime.indexOf('flac') >= 0 || mime.indexOf('opus') >= 0;
+    this.directActive = mime.indexOf('vp09') >= 0 && (!this.hasAudio || this.directMuted);
+  }
+
   async runJob() {
     const ex = this.ex;
+    this.checkDirect(this.string('mime'));
     const count = ex.mm_job_len(this.h);
     const view = new DataView(ex.memory.buffer, ex.mm_job_samples(this.h), count * RECORD);
     const tracks = new Map();
@@ -475,7 +519,11 @@ class Stream {
       if (v.codec) {
         await within(v.decoder.flush(), 'decoding');
       }
-      v.decoder.configure({ codec });
+      try {
+        v.decoder.configure({ codec, hardwareAcceleration: 'prefer-hardware' });
+      } catch (e) {
+        v.decoder.configure({ codec });
+      }
       v.codec = codec;
     }
     v.bitrate = samples[0].bitrate;
@@ -545,10 +593,19 @@ class Stream {
   }
 
   async room(v) {
-    const started = performance.now();
-    while (v.decoder.decodeQueueSize > QUEUE() || (v.encoder && v.encoder.encodeQueueSize > QUEUE())) {
+    let started = performance.now();
+    while (
+      !this.directClosed &&
+      (v.decoder.decodeQueueSize > QUEUE() ||
+        (v.encoder && v.encoder.encodeQueueSize > QUEUE()) ||
+        (this.directActive && this.inFlight >= DIRECT_QUEUE()))
+    ) {
       if (v.error) return;
-      if (performance.now() - started > TIMEOUT) throw new Error('decoding timed out');
+      if (this.directActive && this.inFlight >= DIRECT_QUEUE() && v.decoder.decodeQueueSize <= QUEUE()) {
+        started = performance.now();
+      } else if (performance.now() - started > TIMEOUT) {
+        throw new Error('decoding timed out');
+      }
       await nap(v, 50);
     }
   }
@@ -567,6 +624,7 @@ class Stream {
   }
 
   output(v, frame) {
+    let transferred = false;
     try {
       stats.decoded++;
       v.active = performance.now();
@@ -588,11 +646,22 @@ class Stream {
         return;
       }
       this.kept(v, ts, slot, what === ENCODE_KEY);
+      if (this.directActive) {
+        if (this.directClosed) return;
+        this.inFlight++;
+        const dur = frame.duration > 0 ? frame.duration : Math.round(1e6 / (v.framerate || 30));
+        transferred = true;
+        self.postMessage(
+          { type: 'frame', sb: this.sb, frame, ts: ts / 1e6, dur: dur / 1e6, width, height },
+          [frame]
+        );
+        return;
+      }
       this.encode(v, frame, what === ENCODE_KEY);
     } catch (e) {
       v.error ||= e;
     } finally {
-      frame.close();
+      if (!transferred) frame.close();
     }
   }
 

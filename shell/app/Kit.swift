@@ -44,6 +44,37 @@ class HoverView: FlippedView {
 }
 
 @MainActor
+enum PowerState {
+    private static var started = false
+    private static var observers: [NSObjectProtocol] = []
+
+    static var isConstrained: Bool {
+        let info = ProcessInfo.processInfo
+        return info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical
+    }
+
+    static func start() {
+        guard !started else { return }
+        started = true
+        sync()
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            .NSProcessInfoPowerStateDidChange,
+            ProcessInfo.thermalStateDidChangeNotification,
+        ]
+        for name in names {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { sync() }
+            })
+        }
+    }
+
+    private static func sync() {
+        MBEngine.setLowPowerMode(isConstrained)
+    }
+}
+
+@MainActor
 final class FrameTicker {
     private var link: CADisplayLink?
     private weak var window: NSWindow?
@@ -61,6 +92,9 @@ final class FrameTicker {
         guard link == nil else { return }
         window = view.window
         let link = view.displayLink(target: Target(self), selector: #selector(Target.step(_:)))
+        if PowerState.isConstrained {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        }
         link.add(to: .main, forMode: .common)
         self.link = link
         stats = Stats()

@@ -66,3 +66,51 @@ test('other sites and players without native WebM keep the converter', async () 
   const withoutWebM = await player('youtube.com', { webm: false });
   await withoutWebM(h264, true);
 });
+
+test('synchronous VideoToolbox capabilities eliminate the YouTube AV1 boot race', async () => {
+  function supported(type) {
+    return !/avc|mp4a/.test(type);
+  }
+  class MediaSource {
+    static isTypeSupported(type) { return supported(type); }
+  }
+  class HTMLMediaElement {
+    canPlayType(type) { return supported(type) ? 'probably' : ''; }
+  }
+  class MediaCapabilities {
+    async decodingInfo(config) {
+      const type = (config.video || config.audio).contentType;
+      return { supported: supported(type), powerEfficient: true };
+    }
+  }
+  const mediaCapabilities = new MediaCapabilities();
+  runInNewContext(shim, {
+    origin: 'https://www.youtube.com',
+    __mbgaHwVideo: { vp9: true, av1: false },
+    MediaSource, HTMLMediaElement, MediaCapabilities,
+    navigator: { mediaCapabilities }, SourceBuffer: class {}, Worker: class {}, VideoDecoder: class {},
+  });
+  assert.equal(MediaSource.isTypeSupported(av1), false);
+  assert.equal(MediaSource.isTypeSupported(h264), false);
+  assert.equal(MediaSource.isTypeSupported('video/webm; codecs="vp9"'), true);
+});
+
+test('hardware AV1 stays enabled synchronously on M3/M4 Macs', () => {
+  function supported(type) {
+    return !/avc|mp4a/.test(type);
+  }
+  class MediaSource {
+    static isTypeSupported(type) { return supported(type); }
+  }
+  class HTMLMediaElement {
+    canPlayType(type) { return supported(type) ? 'probably' : ''; }
+  }
+  runInNewContext(shim, {
+    origin: 'https://www.youtube.com',
+    __mbgaHwVideo: { vp9: true, av1: true },
+    MediaSource, HTMLMediaElement,
+    navigator: {}, SourceBuffer: class {}, Worker: class {}, VideoDecoder: class {},
+  });
+  assert.equal(MediaSource.isTypeSupported(av1), true);
+  assert.equal(MediaSource.isTypeSupported(h264), false);
+});

@@ -18,7 +18,7 @@ pub fn streaminfo(rate: u32, channels: u32, block: u32) -> [u8; 34] {
 
 pub fn encode_frame(planes: &[Vec<i16>], rate: u32, frame_number: u64) -> Vec<u8> {
     let block = planes.first().map_or(0, Vec::len);
-    let mut w = BitWriter::default();
+    let mut w = BitWriter::with_capacity(planes.len() * block * 2 + 32);
     w.put(0xfff8, 16);
     let (block_code, block_extra) = block_size_code(block);
     let (rate_code, rate_extra) = rate_code(rate);
@@ -87,6 +87,8 @@ fn put_utf8(w: &mut BitWriter, v: u32) {
     }
 }
 
+const MAX_STACK_BLOCK: usize = 1024;
+
 fn subframe(w: &mut BitWriter, plane: &[i16]) {
     if let Some(&first) = plane.first() {
         if plane.iter().all(|&s| s == first) {
@@ -95,13 +97,105 @@ fn subframe(w: &mut BitWriter, plane: &[i16]) {
             return;
         }
     }
-    let samples: Vec<i32> = plane.iter().map(|&s| i32::from(s)).collect();
+    if plane.len() <= MAX_STACK_BLOCK {
+        let mut stack = [0i32; MAX_STACK_BLOCK];
+        for (dst, &src) in stack[..plane.len()].iter_mut().zip(plane) {
+            *dst = i32::from(src);
+        }
+        subframe_samples(w, &stack[..plane.len()]);
+    } else {
+        let samples: Vec<i32> = plane.iter().map(|&s| i32::from(s)).collect();
+        subframe_samples(w, &samples);
+    }
+}
+
+fn fill_zigzag(samples: &[i32], order: usize, out: &mut [u32]) {
+    let n = samples.len();
+    match order {
+        0 => {
+            for (dst, &s) in out.iter_mut().zip(samples) {
+                *dst = zigzag(s);
+            }
+        }
+        1 => {
+            for (dst, w) in out.iter_mut().zip(samples.windows(2)) {
+                *dst = zigzag(w[1] - w[0]);
+            }
+        }
+        2 => {
+            for (dst, w) in out.iter_mut().zip(samples.windows(3)) {
+                *dst = zigzag(w[2] - 2 * w[1] + w[0]);
+            }
+        }
+        3 => {
+            for (dst, w) in out.iter_mut().zip(samples.windows(4)) {
+                *dst = zigzag(w[3] - 3 * w[2] + 3 * w[1] - w[0]);
+            }
+        }
+        _ => {
+            if n >= 5 {
+                for (dst, w) in out.iter_mut().zip(samples.windows(5)) {
+                    *dst = zigzag(w[4] - 4 * w[3] + 6 * w[2] - 4 * w[1] + w[0]);
+                }
+            }
+        }
+    }
+}
+
+fn rice_cost_zz(zz: &[u32]) -> (u64, u32) {
+    let sum: u64 = zz.iter().map(|&u| u64::from(u)).sum();
+    let count = zz.len() as u64;
+    let mean = sum / count.max(1);
+    let guess = (64 - mean.leading_zeros()).min(14);
+    let k0 = guess.saturating_sub(1);
+    let k1 = guess;
+    let k2 = (guess + 1).min(14);
+    let (mut b0, mut b1, mut b2) = (0u64, 0u64, 0u64);
+    for &u in zz {
+        b0 += u64::from(u >> k0);
+        b1 += u64::from(u >> k1);
+        b2 += u64::from(u >> k2);
+    }
+    let c0 = b0 + count * (1 + u64::from(k0));
+    let c1 = b1 + count * (1 + u64::from(k1));
+    let c2 = b2 + count * (1 + u64::from(k2));
+    let mut best = (c0, k0);
+    if c1 < best.0 {
+        best = (c1, k1);
+    }
+    if c2 < best.0 {
+        best = (c2, k2);
+    }
+    (best.0.saturating_add(10), best.1)
+}
+
+fn subframe_samples(w: &mut BitWriter, samples: &[i32]) {
+    let mut zz_stack = [0u32; MAX_STACK_BLOCK];
+    let mut zz_heap = Vec::new();
+    let zz_buf: &mut [u32] = if samples.len() <= MAX_STACK_BLOCK {
+        &mut zz_stack[..samples.len()]
+    } else {
+        zz_heap.resize(samples.len(), 0);
+        &mut zz_heap
+    };
+    let mut best_zz_stack = [0u32; MAX_STACK_BLOCK];
+    let mut best_zz_heap = Vec::new();
+    let best_zz_buf: &mut [u32] = if samples.len() <= MAX_STACK_BLOCK {
+        &mut best_zz_stack[..samples.len()]
+    } else {
+        best_zz_heap.resize(samples.len(), 0);
+        &mut best_zz_heap
+    };
     let mut best: Option<(u64, usize, u32)> = None;
     for order in 0..=4.min(samples.len()) {
-        let (bits, k) = rice_cost(&residual(&samples, order));
+        let count = samples.len() - order;
+        let zz = &mut zz_buf[..count];
+        fill_zigzag(samples, order, zz);
+        let (bits, k) = rice_cost_zz(zz);
         let total = bits + order as u64 * u64::from(BITS);
         if best.is_none_or(|(b, _, _)| total < b) {
             best = Some((total, order, k));
+            best_zz_buf[..count].copy_from_slice(zz);
         }
     }
     let verbatim = samples.len() as u64 * u64::from(BITS);
@@ -114,49 +208,25 @@ fn subframe(w: &mut BitWriter, plane: &[i16]) {
             w.put(0, 2);
             w.put(0, 4);
             w.put(k, 4);
-            for r in residual(&samples, order) {
-                let u = zigzag(r);
+            let mask = (1u32 << k) - 1;
+            let count = samples.len() - order;
+            for &u in &best_zz_buf[..count] {
                 w.put_unary(u >> k);
-                w.put(u & ((1 << k) - 1), k);
+                w.put(u & mask, k);
             }
         }
         _ => {
             w.put(0b000001 << 1, 8);
-            for &s in &samples {
+            for &s in samples {
                 w.put_signed(s, BITS);
             }
         }
     }
 }
 
-fn residual(s: &[i32], order: usize) -> Vec<i32> {
-    (order..s.len())
-        .map(|i| match order {
-            0 => s[i],
-            1 => s[i] - s[i - 1],
-            2 => s[i] - 2 * s[i - 1] + s[i - 2],
-            3 => s[i] - 3 * s[i - 1] + 3 * s[i - 2] - s[i - 3],
-            _ => s[i] - 4 * s[i - 1] + 6 * s[i - 2] - 4 * s[i - 3] + s[i - 4],
-        })
-        .collect()
-}
-
+#[inline]
 fn zigzag(r: i32) -> u32 {
     ((r << 1) ^ (r >> 31)) as u32
-}
-
-fn rice_cost(res: &[i32]) -> (u64, u32) {
-    let sum: u64 = res.iter().map(|&r| u64::from(zigzag(r))).sum();
-    let mean = sum / (res.len() as u64).max(1);
-    let guess = (64 - mean.leading_zeros()).min(14);
-    let mut best = (u64::MAX, 0);
-    for k in guess.saturating_sub(1)..=(guess + 1).min(14) {
-        let bits: u64 = res.iter().map(|&r| u64::from(zigzag(r) >> k) + 1 + u64::from(k)).sum();
-        if bits < best.0 {
-            best = (bits, k);
-        }
-    }
-    (best.0.saturating_add(10), best.1)
 }
 
 #[derive(Default)]
@@ -167,6 +237,9 @@ struct BitWriter {
 }
 
 impl BitWriter {
+    fn with_capacity(cap: usize) -> Self {
+        BitWriter { bytes: Vec::with_capacity(cap), acc: 0, bits: 0 }
+    }
     fn put(&mut self, v: u32, n: u32) {
         if n == 0 {
             return;
@@ -200,13 +273,42 @@ impl BitWriter {
     }
 }
 
+const CRC8_TABLE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u8;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 0x80 != 0 { crc << 1 ^ 0x07 } else { crc << 1 };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+const CRC16_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = (i as u16) << 8;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 0x8000 != 0 { crc << 1 ^ 0x8005 } else { crc << 1 };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 fn crc8(data: &[u8]) -> u8 {
     let mut crc = 0u8;
     for &b in data {
-        crc ^= b;
-        for _ in 0..8 {
-            crc = if crc & 0x80 != 0 { crc << 1 ^ 0x07 } else { crc << 1 };
-        }
+        crc = CRC8_TABLE[usize::from(crc ^ b)];
     }
     crc
 }
@@ -214,10 +316,7 @@ fn crc8(data: &[u8]) -> u8 {
 fn crc16(data: &[u8]) -> u16 {
     let mut crc = 0u16;
     for &b in data {
-        crc ^= u16::from(b) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 { crc << 1 ^ 0x8005 } else { crc << 1 };
-        }
+        crc = crc << 8 ^ CRC16_TABLE[usize::from((crc >> 8) as u8 ^ b)];
     }
     crc
 }

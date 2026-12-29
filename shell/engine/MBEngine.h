@@ -265,6 +265,7 @@ typedef void (^MBExtensionBridge)(NSString* profilePath,
 + (void)setFormScript:(NSString*)script;
 
 + (void)setConvertsVideo:(BOOL)converts;
++ (void)setLowPowerMode:(BOOL)lowPower;
 
 + (void)setDownloadHandler:(void (^)(MBDownload* download))handler;
 + (void)cancelDownload:(uint32_t)identifier;

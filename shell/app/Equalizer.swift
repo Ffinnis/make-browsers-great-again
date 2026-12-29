@@ -10,12 +10,10 @@ final class EqualizerView: NSView {
     }
 
     var playing = false {
-        didSet {
-            let animate = playing && !Motion.reduced
-            if animate != animating { animating = animate; updateAnimations() }
-        }
+        didSet { syncAnimation() }
     }
     private var animating = false
+    private weak var observedWindow: NSWindow?
 
     var onClick: (() -> Void)?
 
@@ -55,6 +53,43 @@ final class EqualizerView: NSView {
             bar.bounds = CGRect(x: 0, y: 0, width: width, height: bounds.height)
             bar.position = CGPoint(x: CGFloat(i) * (width + gap) + width / 2, y: 0)
             if !animating { bar.transform = CATransform3DMakeScale(1, rest[i], 1) }
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let observedWindow {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification,
+                                                      object: observedWindow)
+        }
+        observedWindow = window
+        if let window {
+            NotificationCenter.default.addObserver(self, selector: #selector(occlusionChanged),
+                                                   name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        }
+        syncAnimation()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        syncAnimation()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        syncAnimation()
+    }
+
+    @objc private func occlusionChanged() {
+        syncAnimation()
+    }
+
+    private func syncAnimation() {
+        let visible = !isHiddenOrHasHiddenAncestor && (window?.occlusionState.contains(.visible) == true)
+        let animate = playing && !Motion.reduced && visible
+        if animate != animating {
+            animating = animate
+            updateAnimations()
         }
     }
 

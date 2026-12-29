@@ -168,10 +168,11 @@
     return nativeIsTypeSupported.call(MS, type);
   }
 
+  var hwVideo = G.__mbgaHwVideo || null;
   var youtube = /^https?:\/\/(?:[\w-]+\.)*youtube(?:-nocookie)?\.com(?::\d+)?$/i.test(G.origin) &&
     nativeSupports('video/webm; codecs="vp9"');
-  var preferVP9 = false;
-  if (youtube && G.navigator.mediaCapabilities) {
+  var preferVP9 = !!(hwVideo && hwVideo.vp9 && !hwVideo.av1 && nativeSupports('video/webm; codecs="vp9"'));
+  if (!hwVideo && youtube && G.navigator.mediaCapabilities) {
     var efficient = function (contentType) {
       return G.navigator.mediaCapabilities.decodingInfo({
         type: 'media-source',
@@ -284,6 +285,14 @@
             return answer.then(function (info) {
               return Object.assign({}, info, { supported: false, smooth: false, powerEfficient: false });
             });
+          }
+          if (hwVideo && !hwVideo.av1 && config && !config.keySystemConfiguration && config.video) {
+            var parsed = parse(config.video.contentType);
+            if (parsed && parsed.codecs.some(function (c) { return /^av01(\.|$)/i.test(c); })) {
+              return answer.then(function (info) {
+                return info.powerEfficient ? Object.assign({}, info, { powerEfficient: false }) : info;
+              });
+            }
           }
           mapped = mapConfig(args[0]);
         } catch (e) {}
@@ -828,8 +837,10 @@
         return;
       }
       var conversion = conversions[data.sb];
-      if (conversion && (data.type === 'output' || data.type === 'error')) {
+      if (conversion && (data.type === 'output' || data.type === 'error' || data.type === 'frame')) {
         conversion.reply(data);
+      } else if (data.type === 'frame' && data.frame) {
+        data.frame.close();
       }
     };
     worker.onerror = function (event) {
@@ -919,6 +930,7 @@
   var resizer = null;
   var seer = null;
   var onBattery = false;
+  var lowPower = !!G.__mbgaLowPower;
   var batteryAsked = false;
   var pageHidden = false;
   var pageAsked = false;
@@ -1179,6 +1191,13 @@
       }
     };
     document.addEventListener('visibilitychange', update);
+    G.addEventListener('__mbga_power', function (event) {
+      var next = !!(event && event.detail && event.detail.lowPower);
+      if (next !== lowPower) {
+        lowPower = next;
+        reportAll();
+      }
+    });
     update();
   }
 
@@ -1223,7 +1242,8 @@
     if (!css) {
       return null;
     }
-    var scale = onBattery ? 1 : G.devicePixelRatio || 1;
+    var constrained = onBattery || lowPower;
+    var scale = constrained ? 1 : G.devicePixelRatio || 1;
     var size;
     var visible;
     if (entry.pip) {
@@ -1250,8 +1270,9 @@
       return null;
     }
     var slow = !entry.pip && (!entry.visible || pageHidden || visible[0] < TINY[0] || visible[1] < TINY[1] ||
-                              (onBattery && visible[1] < SMALL));
-    return { width: width, height: height, fps: slow ? SLOW_FPS : 0 };
+                              (constrained && visible[1] < SMALL));
+    var fps = slow ? SLOW_FPS : (lowPower && !entry.pip ? 24 : 0);
+    return { width: width, height: height, fps: fps };
   }
 
   function report(entry) {
@@ -2741,10 +2762,13 @@
       };
     });
 
-    hookAccessor(proto, 'srcObject', null, function (original) {
+    element.srcObject = hookAccessor(proto, 'srcObject', null, function (original) {
       return function (self, value) {
         if (anyJob) {
-          cancel(jobs.get(self));
+          var job = jobs.get(self);
+          if (job && (!job.directObj || value !== job.directObj)) {
+            cancel(job);
+          }
         }
         if (Handle && value instanceof Handle) {
           showHandle(self, value);
@@ -2894,6 +2918,9 @@
 
     function stillOurs(job) {
       var el = job.el;
+      if (job.directObj) {
+        return el.srcObject === job.directObj;
+      }
       if (el.srcObject) {
         return false;
       }
@@ -2920,6 +2947,30 @@
       return null;
     }
 
+    function closeDirect(job) {
+      var ds = job.directStream;
+      if (!ds) {
+        return;
+      }
+      job.directStream = null;
+      job.directObj = null;
+      clearTimer(ds.timer);
+      ds.timer = 0;
+      if (ds.observer) {
+        ds.observer.disconnect();
+        ds.observer = null;
+      }
+      while (ds.queue.length) {
+        ds.queue.shift().frame.close();
+      }
+      try {
+        ds.writer.close();
+      } catch (e) {}
+      try {
+        ds.gen.stop();
+      } catch (e) {}
+    }
+
     function cancel(job) {
       if (!job || job.done) {
         return;
@@ -2932,6 +2983,7 @@
       if (job.fetch) {
         job.fetch.abort();
       }
+      closeDirect(job);
       unregister(job.id, job);
       if (job.unwatch) {
         job.unwatch();
@@ -2985,6 +3037,8 @@
         drained: false, failed: false, done: false, swapped: false, wake: null, mime: null,
         ready: null, resolve: null, size: null, natural: null, opened: false, reached: 0, windowStart: 0,
         offset: 0, ranges: null, unwatch: null, keepalive: 0,
+        direct: typeof G.MediaStreamTrackGenerator === 'function' && el instanceof Video && !el.controls,
+        directStream: null, directObj: null, hasAudio: false, directTime: 0,
       };
       job.ready = new Promise(function (resolve) {
         job.resolve = resolve;
@@ -3001,7 +3055,7 @@
         job.size = size;
         sendJobSize(job);
       });
-      startStream(job, 0);
+      startStream(job, 0, true);
     }
 
     function sendJobSize(job) {
@@ -3014,7 +3068,7 @@
       post({ type: 'size', sb: job.id, width: size.width, height: size.height, fps: size.fps || 0 });
     }
 
-    function startStream(job, start) {
+    function startStream(job, start, allowDirect) {
       if (job.id) {
         unregister(job.id, job);
       }
@@ -3025,9 +3079,159 @@
       job.drained = false;
       job.sentSize = null;
       var id = job.id = register(job, streamReply, streamFailed);
-      post({ type: 'open', sb: id, mime: 'progressive', start: start });
+      var useDirect = allowDirect !== false && job.direct && !job.el.controls;
+      post({ type: 'open', sb: id, mime: 'progressive', start: start, direct: useDirect, muted: job.el.muted });
       sendJobSize(job);
       download(job, id, 0);
+    }
+
+    function attachDirect(job, first) {
+      if (!stillOurs(job)) {
+        cancel(job);
+        return false;
+      }
+      var el = job.el;
+      var signal = job.abort.signal;
+      var wantPlay = el.autoplay || !el.paused;
+      var gen = new G.MediaStreamTrackGenerator({ kind: 'video' });
+      var writer = gen.writable.getWriter();
+      var stream = new MediaStream([gen]);
+      var ds = {
+        gen: gen, writer: writer, queue: [], timer: 0, baseTs: first.ts, baseNow: 0,
+        currentTime: first.ts, shown: false, writing: false, ended: false, visible: true,
+        observer: null, sinkReady: false,
+      };
+      job.directStream = ds;
+      job.directObj = stream;
+      job.swapped = true;
+      var resume = function () {
+        ds.baseNow = performance.now();
+        ds.baseTs = ds.currentTime;
+        pumpDirect(job);
+      };
+      el.addEventListener('play', resume, { signal: signal });
+      el.addEventListener('playing', resume, { signal: signal });
+      el.addEventListener('ratechange', resume, { signal: signal });
+      el.addEventListener('pause', function () {
+        clearTimer(ds.timer);
+        ds.timer = 0;
+      }, { signal: signal });
+      el.addEventListener('volumechange', function () {
+        if (!el.muted && job.hasAudio && !job.done) {
+          var at = ds.currentTime;
+          closeDirect(job);
+          job.direct = false;
+          element.srcObject.set.call(el, null);
+          startStream(job, at, false);
+        }
+      }, { signal: signal });
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) {
+          resume();
+        } else {
+          clearTimer(ds.timer);
+          ds.timer = 0;
+        }
+      }, { signal: signal });
+      if (G.IntersectionObserver) {
+        ds.observer = new IntersectionObserver(function (entries) {
+          var vis = entries.some(function (e) { return e.isIntersecting; });
+          if (vis !== ds.visible) {
+            ds.visible = vis;
+            if (vis) {
+              resume();
+            } else {
+              clearTimer(ds.timer);
+              ds.timer = 0;
+            }
+          }
+        }, { rootMargin: NEAR });
+        ds.observer.observe(el);
+      }
+      element.srcObject.set.call(el, stream);
+      if (wantPlay) {
+        var playPromise = el.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(function () {});
+        }
+      }
+      setTimer(function () {
+        if (job.done || job.directStream !== ds) {
+          return;
+        }
+        ds.sinkReady = true;
+        pumpDirect(job);
+      }, 30);
+      job.resolve(true);
+      return true;
+    }
+
+    function pumpDirect(job) {
+      var ds = job.directStream;
+      if (job.done || !ds || ds.writing || !ds.sinkReady) {
+        return;
+      }
+      if (!ds.queue.length) {
+        if (job.read && job.received >= job.sent) {
+          if (!job.drained) {
+            job.drained = true;
+            post({ type: 'drain', sb: job.id, seq: ++job.sent });
+            return;
+          }
+          if (job.el.loop && !job.el.paused && ds.visible && !document.hidden) {
+            ds.ended = false;
+            ds.shown = false;
+            startStream(job, 0, true);
+          } else if (!ds.ended) {
+            ds.ended = true;
+            job.el.dispatchEvent(new NativeEvent('ended'));
+          }
+        }
+        return;
+      }
+      var needFirstFrame = !ds.shown || job.el.readyState < 2;
+      if (!needFirstFrame && (job.el.paused || !ds.visible || document.hidden)) {
+        return;
+      }
+      var item = ds.queue[0];
+      if (!ds.shown) {
+        ds.baseNow = performance.now();
+        ds.baseTs = item.ts;
+      } else if (!needFirstFrame) {
+        var rate = job.el.playbackRate > 0 ? job.el.playbackRate : 1;
+        var target = ds.baseNow + ((item.ts - ds.baseTs) / rate) * 1000;
+        var delay = target - performance.now();
+        if (delay > 2) {
+          clearTimer(ds.timer);
+          ds.timer = setTimer(function () {
+            ds.timer = 0;
+            pumpDirect(job);
+          }, Math.min(delay, 250));
+          return;
+        }
+        if (delay < -120) {
+          ds.baseNow = performance.now();
+          ds.baseTs = item.ts;
+        }
+      }
+      ds.queue.shift();
+      ds.writing = true;
+      ds.shown = true;
+      ds.currentTime = item.ts;
+      job.directTime = item.ts;
+      var id = job.id;
+      ds.writer.write(item.frame).then(function () {
+        item.frame.close();
+        if (job.id === id) {
+          post({ type: 'ack', sb: id });
+        }
+        ds.writing = false;
+        wake(job);
+        pumpDirect(job);
+      }, function () {
+        item.frame.close();
+        ds.writing = false;
+      });
     }
 
     function streamFailed(job, message, id) {
@@ -3039,6 +3243,18 @@
 
     function streamReply(job, data, id) {
       if (job.id !== id || job.done) {
+        if (data.type === 'frame' && data.frame) {
+          data.frame.close();
+        }
+        return;
+      }
+      if (data.type === 'frame') {
+        if (!job.directStream && !attachDirect(job, data)) {
+          data.frame.close();
+          return;
+        }
+        job.directStream.queue.push({ frame: data.frame, ts: data.ts, dur: data.dur });
+        pumpDirect(job);
         return;
       }
       if (data.type === 'error') {
@@ -3048,6 +3264,17 @@
       }
       job.received++;
       job.mime = data.mime || job.mime;
+      if (data.hasAudio) {
+        job.hasAudio = true;
+      }
+      if (data.direct) {
+        if (typeof data.need === 'number' && data.need >= 0 && data.need !== job.offset) {
+          download(job, id, data.need);
+        }
+        pumpDirect(job);
+        wake(job);
+        return;
+      }
       var held = Array.isArray(data.held) ? data.held.map(function (group) {
         return group && group.bytes;
       }) : [data.held];
@@ -3118,7 +3345,11 @@
             }
             if (chunk.done) {
               job.read = true;
-              feed(job);
+              if (job.directStream) {
+                pumpDirect(job);
+              } else {
+                feed(job);
+              }
               return;
             }
             var view = chunk.value;
@@ -3146,6 +3377,18 @@
 
     function room(job) {
       return new Promise(function check(resolve) {
+        if (job.directStream) {
+          if (job.done || (job.sent - job.received < 2 && job.directStream.queue.length < 4)) {
+            resolve();
+            return;
+          }
+          job.wake = function () {
+            job.wake = null;
+            check(resolve);
+          };
+          keepAlive(job);
+          return;
+        }
         var buffered = 0;
         var sb = job.sb;
         if (sb && !job.done) {
@@ -3212,7 +3455,7 @@
         return;
       }
       job.reached = time;
-      startStream(job, time);
+      startStream(job, time, false);
     }
 
     function attach(job) {

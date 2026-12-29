@@ -1,5 +1,8 @@
 #import "MBEngine.h"
 
+#import <CoreMedia/CoreMedia.h>
+#import <VideoToolbox/VideoToolbox.h>
+
 #include <fcntl.h>
 #include <os/log.h>
 #include <unistd.h>
@@ -80,6 +83,7 @@
 - (void)engineDidPickNode:(int)backendNodeId;
 - (void)engineInspectAt:(NSPoint)point;
 - (void)engineAskToLeave:(BOOL)reload reply:(void (^)(BOOL leave))reply;
+- (void)engineSetLowPowerMode:(BOOL)lowPower;
 @end
 
 extern "C" bool mbga_core_should_block(const uint8_t* url,
@@ -122,6 +126,7 @@ MBPageScript g_extension_script = nil;
 const char kBridgeOrigin[] = "https://mbga-extension.invalid/";
 bool g_reject_drops = false;
 bool g_convert_video = false;
+bool g_low_power_mode = false;
 void (^g_download_handler)(MBDownload* download) = nil;
 std::map<uint32_t, CefRefPtr<CefDownloadItemCallback>> g_downloads;
 std::map<std::pair<int, uint32_t>, uint32_t> g_download_ids;
@@ -288,8 +293,27 @@ NSString* MediaResource(NSString* name) {
               : nil;
 }
 
+std::string HardwareVideoCapabilitiesPrefix() {
+  static const std::string prefix = [] {
+    VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
+    VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1);
+    bool vp9 = VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9);
+    bool av1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
+    return std::string("globalThis.__mbgaHwVideo={vp9:") +
+           (vp9 ? "true" : "false") + ",av1:" + (av1 ? "true" : "false") +
+           "};\n";
+  }();
+  return prefix;
+}
+
 const std::string& MediaShim() {
-  static const std::string shim = MediaResource(@"shim.js").UTF8String ?: "";
+  static const std::string shim = [] {
+    NSString* raw = MediaResource(@"shim.js");
+    if (!raw || raw.length == 0) {
+      return std::string();
+    }
+    return HardwareVideoCapabilitiesPrefix() + raw.UTF8String;
+  }();
   return shim;
 }
 
@@ -783,6 +807,7 @@ CefRefPtr<CefDictionaryValue> BrowserExtraInfo(const std::string& url) {
   CefRefPtr<CefDictionaryValue> info = CefDictionaryValue::Create();
   bool convert = g_convert_video && !MediaShim().empty();
   info->SetBool("convert_video", convert);
+  info->SetBool("low_power", g_low_power_mode);
   if (convert) {
     info->SetString("media_shim", MediaShim());
   }
@@ -1315,7 +1340,15 @@ class BrowserApp : public CefApp, public CefBrowserProcessHandler {
         "InvisibleSVGAnimationThrottling,V8SingleThreadedGCInBackground,"
         "RestrictThreadPoolInBackground,"
         "IsolatesPriorityBestEffortWhenHidden,OnBeginFrameThrottleVideo,"
-        "SingleVideoFrameRateThrottling");
+        "SingleVideoFrameRateThrottling,VideoToolboxCompressedPixelFormats,"
+        "VideoDecodeBatching,VSyncDecoding,"
+        "VSyncAlignedPresentationForScrolling,CADisplayLinkInBrowser,"
+        "CADisplayLinkInGpu,ThrottleFullscreenVideoActiveTab,"
+        "ClearVideoFrameResourcesInBackground,"
+        "ClearCanvasResourcesInBackground,Canvas2DHibernation,"
+        "HideDelegatedFrameHostMac,SuspendMediaForFrozenFrames,"
+        "OptimizedRealtimeThreadingMac,AudioOutputControllerRequestBeforeRead,"
+        "SkiaGraphiteUsePersistentCache,BatterySaverModeAlignWakeUps");
     AppendDefaultSwitch(command_line, "disk-cache-size", "536870912");
     AppendDefaultSwitch(command_line, "disable-component-update");
     AppendDefaultSwitch(command_line, "disable-domain-reliability");
@@ -4463,6 +4496,16 @@ class CookieKeys : public CefCookieVisitor {
   g_convert_video = converts;
 }
 
++ (void)setLowPowerMode:(BOOL)lowPower {
+  if (g_low_power_mode == static_cast<bool>(lowPower)) {
+    return;
+  }
+  g_low_power_mode = lowPower;
+  for (MBWebView* view in g_views) {
+    [view engineSetLowPowerMode:lowPower];
+  }
+}
+
 + (BOOL)usesMockKeychain {
 #if defined(MBGA_MOCK_KEYCHAIN)
   return YES;
@@ -4979,6 +5022,20 @@ class CookieKeys : public CefCookieVisitor {
   if (_browser) {
     _browser->ReloadIgnoreCache();
   }
+}
+
+- (void)engineSetLowPowerMode:(BOOL)lowPower {
+  if (!_browser) {
+    return;
+  }
+  CefRefPtr<CefFrame> main = _browser->GetMainFrame();
+  if (!main) {
+    return;
+  }
+  CefRefPtr<CefProcessMessage> msg =
+      CefProcessMessage::Create("mbga.powerState");
+  msg->GetArgumentList()->SetBool(0, lowPower);
+  main->SendProcessMessage(PID_RENDERER, msg);
 }
 
 - (void)setPicking:(BOOL)picking {
