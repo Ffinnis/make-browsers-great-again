@@ -193,6 +193,14 @@
     });
   }
 
+  var workersRequested = false;
+  function requestWorkers() {
+    if (!workersRequested && isWindow) {
+      workersRequested = true;
+      debug('__mbga_media_workers');
+    }
+  }
+
   function convertible(type) {
     if (broken || typeof NativeWorker !== 'function' || typeof G.WebAssembly !== 'object' ||
         typeof G.VideoDecoder !== 'function') {
@@ -200,8 +208,12 @@
     }
     try {
       var mapped = mapType(type);
-      return !!mapped && withinLimits(type) && !nativeSupports(type) && nativeSupports(mapped) &&
+      var ok = !!mapped && withinLimits(type) && !nativeSupports(type) && nativeSupports(mapped) &&
         canCompile();
+      if (ok) {
+        requestWorkers();
+      }
+      return ok;
     } catch (e) {
       return false;
     }

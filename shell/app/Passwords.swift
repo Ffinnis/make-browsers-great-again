@@ -353,7 +353,10 @@ enum FormScript {
     const ACCOUNT = /user|e-?mail|login|account|identifier|phone|nick/i;
     const named = f => /username|email/.test(f.autocomplete) || ACCOUNT.test(labels(f));
     const scope = el => el.form || el.closest('form') || el.getRootNode();
-    const passwords = root => [...root.querySelectorAll('input[type=password]')].filter(f => isPassword(f) && shown(f));
+    const passwords = root => {
+      const list = root.querySelectorAll('input[type=password]');
+      return list.length ? [...list].filter(f => isPassword(f) && shown(f)) : [];
+    };
     const userField = (root, password) => {
       const fields = [...root.querySelectorAll('input')].filter(f => isText(f) && shown(f) &&
         (!password || f.compareDocumentPosition(password) & Node.DOCUMENT_POSITION_FOLLOWING));
@@ -368,7 +371,7 @@ enum FormScript {
       const step = root instanceof HTMLFormElement && named(el) && root.querySelectorAll('input:not([type=hidden])').length <= 3;
       return /username/.test(el.autocomplete) || step ? 'username' : null;
     };
-    let focused = null, open = false, filling = false, sent = '', watching = 0;
+    let focused = null, open = false, filling = false, touched = false, sent = '', watching = 0;
     const target = e => e.composedPath()[0];
     const report = el => {
       const k = kind(el);
@@ -378,8 +381,10 @@ enum FormScript {
       return true;
     };
     document.addEventListener('focusin', e => {
-      if (filling || target(e) === focused) return;
-      focused = report(target(e)) ? target(e) : null;
+      const el = target(e);
+      if (filling || el === focused) return;
+      if (!(el instanceof HTMLInputElement)) { focused = null; return; }
+      focused = report(el) ? el : null;
     }, true);
     document.addEventListener('focusout', e => {
       if (filling || target(e) !== focused) return;
@@ -387,7 +392,15 @@ enum FormScript {
       send({ t: 'blur' });
     }, true);
     document.addEventListener('mousedown', e => { if (!open && focused && target(e) === focused) report(focused); }, true);
-    document.addEventListener('input', e => { if (open && !filling && target(e) === focused) send({ t: 'typing' }); }, true);
+    document.addEventListener('input', e => {
+      const el = target(e);
+      if (el instanceof HTMLInputElement && (el.type === 'password' || isText(el))) touched = true;
+      if (open && !filling && el === focused) send({ t: 'typing' });
+    }, true);
+    document.addEventListener('change', e => {
+      const el = target(e);
+      if (el instanceof HTMLInputElement && (el.type === 'password' || isText(el))) touched = true;
+    }, true);
     addEventListener('scroll', () => { if (open) send({ t: 'typing' }); }, { capture: true, passive: true });
     document.addEventListener('keydown', e => {
       if (!focused || target(e) !== focused) return;
@@ -428,8 +441,9 @@ enum FormScript {
       }
       watch(password);
     };
-    document.addEventListener('submit', e => candidate(e.target), true);
+    document.addEventListener('submit', e => { if (touched || focused) candidate(e.target); }, true);
     document.addEventListener('click', e => {
+      if (!touched) return;
       const button = target(e).closest && target(e).closest('button, input[type=submit], input[type=image], [role=button]');
       if (button) candidate(scope(button));
     }, true);

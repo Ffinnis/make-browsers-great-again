@@ -260,6 +260,7 @@ typedef void (^MBExtensionBridge)(NSString* profilePath,
              earlyScript:(MBEarlyScript)early;
 
 + (void)setRequestFilterEnabled:(BOOL)enabled;
++ (void)setUsesFastRequestFilter:(BOOL)fast;
 
 + (void)setFormScript:(NSString*)script;
 

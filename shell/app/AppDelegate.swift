@@ -40,7 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                                                name: UserDefaults.didChangeNotification, object: nil)
         AdBlocking.install(core: core)
         MBEngine.setFormScript(FormScript.source)
-        AdBlocking.updateLists(core: core, loaded: AdBlocking.loadCached(core: core))
+        AdBlocking.updateLists(core: core)
         let window = makeWindow(for: primary)
         primary.becomeFront()
         finishLaunchQueue()

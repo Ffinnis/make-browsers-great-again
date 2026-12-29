@@ -1,4 +1,9 @@
+#include <map>
+#include <string>
+
 #include "include/cef_app.h"
+#include "include/cef_parser.h"
+#include "include/cef_render_process_handler.h"
 #include "include/wrapper/cef_library_loader.h"
 
 #if defined(CEF_USE_SANDBOX)
@@ -7,15 +12,146 @@
 
 namespace {
 
-class HelperApp : public CefApp {
+constexpr char kPiPObserverScript[] =
+    "(function(){if(window.__mbgaPip)return;window.__mbgaPip=1;"
+    "document.addEventListener('enterpictureinpicture',function(){"
+    "console.debug('__mbga_pip:1');},true);"
+    "document.addEventListener('leavepictureinpicture',function(e){"
+    "var v=e&&e.target;var a=!!(v&&!v.paused&&!v.ended);"
+    "setTimeout(function(){var p=!!(v&&!v.paused&&!v.ended);"
+    "console.debug('__mbga_pip:'+(document.pictureInPictureElement?'1':"
+    "('0:'+(a&&p?'back':'close'))));},0);},true);})();";
+
+constexpr char kMediaObserverScript[] =
+    "(function(){if(window.__mbgaMediaObs)return;window.__mbgaMediaObs=1;"
+    "var last=false,t=0;"
+    "function check(){t=0;var p=false;"
+    "var ms=document.querySelectorAll('video,audio');"
+    "for(var i=0;i<ms.length;i++){var m=ms[i];"
+    "if(!m.paused&&!m.muted&&m.volume>0&&m.readyState>1){p=true;break;}}"
+    "if(p!==last){last=p;console.debug('__mbga_media:'+(p?1:0));}}"
+    "function kick(e){var el=e&&e.target;"
+    "if(!el||!(el.tagName==='VIDEO'||el.tagName==='AUDIO'))return;"
+    "if(!t)t=setTimeout(check,150);}"
+    "['play','playing','pause','ended','volumechange'].forEach(function(ev){"
+    "document.addEventListener(ev,kick,true);});})();";
+
+bool IsWebScheme(const std::string& scheme) {
+  return scheme == "http" || scheme == "https";
+}
+
+void EvalInContext(CefRefPtr<CefV8Context> context, const std::string& code) {
+  if (code.empty() || !context) {
+    return;
+  }
+  CefRefPtr<CefV8Value> retval;
+  CefRefPtr<CefV8Exception> exception;
+  context->Eval(code, "", 0, retval, exception);
+}
+
+class HelperApp : public CefApp, public CefRenderProcessHandler {
  public:
+  CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override {
+    return this;
+  }
+
   void OnBeforeCommandLineProcessing(
       const CefString& process_type,
       CefRefPtr<CefCommandLine> command_line) override {
     command_line->RemoveSwitch("remote-debugging-pipe");
   }
 
+  void OnBrowserCreated(CefRefPtr<CefBrowser> browser,
+                        CefRefPtr<CefDictionaryValue> extra_info) override {
+    if (!extra_info) {
+      return;
+    }
+    BrowserState state;
+    state.convert_video = extra_info->GetBool("convert_video");
+    state.doc_host = extra_info->GetString("doc_host").ToString();
+    state.doc_script = extra_info->GetString("doc_script").ToString();
+    if (extra_info->HasKey("media_shim")) {
+      std::string shim = extra_info->GetString("media_shim").ToString();
+      if (!shim.empty()) {
+        media_shim_ = std::move(shim);
+      }
+    }
+    browsers_[browser->GetIdentifier()] = std::move(state);
+  }
+
+  void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override {
+    browsers_.erase(browser->GetIdentifier());
+  }
+
+  bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
+                                CefRefPtr<CefFrame> frame,
+                                CefProcessId source_process,
+                                CefRefPtr<CefProcessMessage> message) override {
+    std::string name = message->GetName().ToString();
+    CefRefPtr<CefListValue> args = message->GetArgumentList();
+    if (name == "mbga.docScript" && args && args->GetSize() >= 2) {
+      auto& state = browsers_[browser->GetIdentifier()];
+      state.doc_host = args->GetString(0).ToString();
+      state.doc_script = args->GetString(1).ToString();
+      return true;
+    }
+    if (name == "mbga.mediaShim" && args && args->GetSize() >= 2) {
+      auto& state = browsers_[browser->GetIdentifier()];
+      state.convert_video = args->GetBool(0);
+      std::string shim = args->GetString(1).ToString();
+      if (!shim.empty()) {
+        media_shim_ = std::move(shim);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  void OnContextCreated(CefRefPtr<CefBrowser> browser,
+                        CefRefPtr<CefFrame> frame,
+                        CefRefPtr<CefV8Context> context) override {
+    if (!frame || !context) {
+      return;
+    }
+    CefURLParts parts;
+    if (!CefParseURL(frame->GetURL(), parts)) {
+      return;
+    }
+    std::string scheme = CefString(&parts.scheme).ToString();
+    bool web = IsWebScheme(scheme);
+    bool ext = scheme == "chrome-extension";
+    if (!web && !ext) {
+      return;
+    }
+    auto it = browsers_.find(browser->GetIdentifier());
+    const BrowserState* state = it != browsers_.end() ? &it->second : nullptr;
+    if (web) {
+      EvalInContext(context, kPiPObserverScript);
+      if (frame->IsMain()) {
+        EvalInContext(context, kMediaObserverScript);
+      }
+      if (state && state->convert_video && !media_shim_.empty()) {
+        EvalInContext(context, media_shim_);
+      }
+    }
+    if (frame->IsMain() && state && !state->doc_script.empty()) {
+      std::string host = CefString(&parts.host).ToString();
+      if (host == state->doc_host) {
+        EvalInContext(context, state->doc_script);
+      }
+    }
+  }
+
  private:
+  struct BrowserState {
+    bool convert_video = false;
+    std::string doc_host;
+    std::string doc_script;
+  };
+
+  std::map<int, BrowserState> browsers_;
+  std::string media_shim_;
+
   IMPLEMENT_REFCOUNTING(HelperApp);
 };
 

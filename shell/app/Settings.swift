@@ -176,12 +176,10 @@ private final class SettingsPaneController: NSViewController {
             Self.select(sleep, store.sleepAfterSecs, in: delays) { "After \(Duration.seconds(Int64(clamping: $0)).formatted(.units(width: .wide)))" }
             Self.select(limit, store.maxLiveTabs, in: limits) { "\($0) Tabs" }
         }
-
         let awake = sitesField(placeholder: "mail.google.com, slack.com") { [store] sites in store.setKeepAwakeSites(sites) }
         refreshers.append { [store] in
             if awake.currentEditor() == nil { awake.stringValue = store.keepAwakeSites.joined(separator: ", ") }
         }
-
         let video = VideoSettings.rows(store: store, label: label, caption: caption, checkbox: checkbox) {
             refreshers.append($0)
         }
@@ -664,18 +662,8 @@ private final class SettingsPaneController: NSViewController {
 
 private extension SettingsPaneController {
     func memoryRows() -> [[NSView]] {
-        let limits: [(String, UInt32)] = [
-            ("1.5 GB", 1500), ("2 GB", 2000), ("2.5 GB", 2500), ("3 GB", 3000), ("4 GB", 4000),
-            ("6 GB", 6000), ("8 GB", 8000), ("No Limit", 0),
-        ]
-        let limit = popUp(limits.map(\.0)) { [store] i in
-            if i < limits.count { store.setMemoryLimit(limits[i].1) }
+        SleepSettings.rows(store: store, label: label, caption: caption, popUp: popUp) {
+            refreshers.append($0)
         }
-        refreshers.append { [store] in
-            Self.select(limit, store.memoryLimitMB, in: limits) { String(format: "%.1f GB", Double($0) / 1000) }
-        }
-        let about = "When MBGA uses more memory than this, idle tabs you used longest ago go to sleep until it's back under. "
-            + "Recently used tabs, the tab you're on, tabs playing sound, tabs with unsent form input and tabs kept awake stay loaded."
-        return [[label("Memory limit:"), limit], [NSGridCell.emptyContentView, caption(about)]]
     }
 }

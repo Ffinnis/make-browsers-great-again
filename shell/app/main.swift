@@ -39,7 +39,8 @@ case .startedEngine(let urls):
 
 let hasBrowserDevTools = engineStarted ? false : MBEngine.claimDevToolsPipe()
 let core = BrowserCore(dataDir: dataDirectory.path)
-let loadsExtensionHelper = hasBrowserDevTools && core.snapshot().profiles.contains {
+let initialSnapshot = core.snapshot()
+let loadsExtensionHelper = hasBrowserDevTools && initialSnapshot.profiles.contains {
     !InstalledExtension.all(in: core.profileDir(profileId: $0.id)).isEmpty
 }
 let app = MBApplication.shared
@@ -49,7 +50,7 @@ if !engineStarted {
     switch MBEngine.start(
         withArguments: CommandLine.arguments,
         rootCachePath: core.engineRootDir(),
-        strictSiteIsolation: core.snapshot().strictSiteIsolation,
+        strictSiteIsolation: initialSnapshot.strictSiteIsolation,
         isolatedOrigins: core.isolatedOrigins()
     ) {
     case .started: break
@@ -59,7 +60,7 @@ if !engineStarted {
     }
 }
 
-MBEngine.setConvertsVideo(core.snapshot().convertVideo)
+MBEngine.setConvertsVideo(initialSnapshot.convertVideo)
 MainActor.assumeIsolated { DownloadCenter.start(core: core) }
 
 let appDelegate = MainActor.assumeIsolated { AppDelegate(core: core, initialURLs: initialURLs) }

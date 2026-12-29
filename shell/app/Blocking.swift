@@ -4,6 +4,8 @@ enum AdBlocking {
     private static let maxAge: TimeInterval = 4 * 86_400
 
     nonisolated static func install(core: BrowserCore) {
+        core.registerRequestFilter()
+        MBEngine.setUsesFastRequestFilter(true)
         MBEngine.setRequestFilter { url, source, page, kind, method in
             core.shouldBlock(url: url, sourceUrl: source, pageUrl: page, kind: kind, method: method)
         } pageScript: { page in
@@ -23,9 +25,9 @@ enum AdBlocking {
         core.loadCachedFilters()
     }
 
-    nonisolated static func updateLists(core: BrowserCore, loaded: Bool) {
-        Task.detached(priority: .utility) {
-            if !loaded { _ = core.loadFilters() }
+    nonisolated static func updateLists(core: BrowserCore) {
+        Task.detached(priority: .userInitiated) {
+            if !core.loadCachedFilters() { _ = core.loadFilters() }
             let dir = URL(fileURLWithPath: core.filterDir(), isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             var changed = false

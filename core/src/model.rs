@@ -764,7 +764,7 @@ impl State {
                     !t.audible
                         && !t.page.editing
                         && !self.stays_awake(t)
-                        && now.saturating_sub(t.last_active_ms) >= after_ms
+                        && now.saturating_sub(t.last_used_ms()) >= after_ms
                 })
             })
             .collect()
@@ -943,8 +943,11 @@ impl State {
     }
 
     pub fn collect_freezers(&mut self, now: u64) -> Vec<Id> {
+        if self.policy.freeze_after_secs == 0 {
+            return Vec::new();
+        }
         let visible = self.visible_tabs();
-        let after_ms = self.policy.freeze_after_secs * 1000;
+        let after_ms = self.policy.freeze_after_secs.saturating_mul(1000);
         let mut ids: Vec<Id> = self.tabs.keys().copied().collect();
         ids.sort_unstable();
         let keep_awake = &self.keep_awake;
@@ -1089,10 +1092,16 @@ impl State {
             0 => usize::MAX,
             max => max as usize,
         };
-        let (timeout_ms, max_live) = match pressure {
-            Pressure::Normal => (after_ms, limit),
-            Pressure::Warning => (after_ms / 4, (limit.min(Policy::default().max_live_tabs as usize) / 2).max(1)),
-            Pressure::Critical => (0, 0),
+        let (timeout_ms, max_live, min_idle_ms) = match pressure {
+            Pressure::Normal => (after_ms, limit, 0),
+            Pressure::Warning => {
+                if self.limit_slept_ms != 0 && now.saturating_sub(self.limit_slept_ms) < LIMIT_SETTLE_MS {
+                    return Vec::new();
+                }
+                let warn_timeout = if after_ms == u64::MAX { u64::MAX } else { (after_ms / 4).max(LIMIT_MIN_IDLE_MS) };
+                (warn_timeout, (limit.min(Policy::default().max_live_tabs as usize) / 2).max(1), LIMIT_MIN_IDLE_MS)
+            }
+            Pressure::Critical => (0, 0, 0),
         };
         let fronts: HashSet<Id> = match pressure {
             Pressure::Critical => HashSet::new(),
@@ -1135,7 +1144,11 @@ impl State {
             if t.audible || t.page.editing || self.stays_awake(t) {
                 continue;
             }
-            let idle = now.saturating_sub(t.last_used_ms()) >= timeout_ms;
+            let elapsed = now.saturating_sub(t.last_used_ms());
+            if elapsed < min_idle_ms {
+                continue;
+            }
+            let idle = elapsed >= timeout_ms;
             if idle || remaining > max_live {
                 sleepers.push(t.id);
                 remaining -= 1;

@@ -82,6 +82,17 @@
 - (void)engineAskToLeave:(BOOL)reload reply:(void (^)(BOOL leave))reply;
 @end
 
+extern "C" bool mbga_core_should_block(const uint8_t* url,
+                                       size_t url_len,
+                                       const uint8_t* source,
+                                       size_t source_len,
+                                       const uint8_t* page,
+                                       size_t page_len,
+                                       const uint8_t* kind,
+                                       size_t kind_len,
+                                       const uint8_t* method,
+                                       size_t method_len);
+
 namespace {
 
 CefScopedLibraryLoader* g_library_loader = nullptr;
@@ -101,6 +112,7 @@ bool g_strict_site_isolation = true;
 std::string g_isolated_origins;
 MBRequestFilter g_request_filter = nil;
 std::atomic<bool> g_request_filter_enabled{true};
+std::atomic<bool> g_use_fast_filter{false};
 MBPageScript g_page_script = nil;
 MBEarlyScript g_early_script = nil;
 MBPageReply g_page_reply = nil;
@@ -172,16 +184,6 @@ constexpr char kMediaProbeScript[] =
     "if(a&&a.isContentEditable&&a.textContent.trim())d=true;"
     "console.debug('__mbga_page:'+Math.round(scrollY)+':'+(d?1:0));"
     "console.debug('__mbga_media:'+(p?1:0));}catch(e){}})();";
-
-constexpr char kPiPObserverScript[] =
-    "(function(){if(window.__mbgaPip)return;window.__mbgaPip=1;"
-    "document.addEventListener('enterpictureinpicture',function(){"
-    "console.debug('__mbga_pip:1');},true);"
-    "document.addEventListener('leavepictureinpicture',function(e){"
-    "var v=e&&e.target;var a=!!(v&&!v.paused&&!v.ended);"
-    "setTimeout(function(){var p=!!(v&&!v.paused&&!v.ended);"
-    "console.debug('__mbga_pip:'+(document.pictureInPictureElement?'1':"
-    "('0:'+(a&&p?'back':'close'))));},0);},true);})();";
 
 constexpr char kExitPiPScript[] =
     "(function(){try{var q=[document];while(q.length){var d=q.shift();"
@@ -260,6 +262,7 @@ constexpr char kResumeMediaScript[] =
 
 constexpr char kCodecRequest[] = "__mbga_codec";
 constexpr char kCodecFramePrefix[] = "__mbga_codec_frame:";
+constexpr char kMediaWorkersRequest[] = "__mbga_media_workers";
 constexpr char kConverterWorker[] = "MBGA video converter";
 constexpr char kAutoAttachFrames[] =
     "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":"
@@ -776,6 +779,27 @@ NSString* DocumentScriptFor(const std::string& url) {
   return nil;
 }
 
+CefRefPtr<CefDictionaryValue> BrowserExtraInfo(const std::string& url) {
+  CefRefPtr<CefDictionaryValue> info = CefDictionaryValue::Create();
+  bool convert = g_convert_video && !MediaShim().empty();
+  info->SetBool("convert_video", convert);
+  if (convert) {
+    info->SetString("media_shim", MediaShim());
+  }
+  CefURLParts parts;
+  if (!url.empty() && CefParseURL(url, parts)) {
+    std::string scheme = CefString(&parts.scheme).ToString();
+    if (scheme == "http" || scheme == "https" || scheme == "chrome-extension") {
+      NSString* script = DocumentScriptFor(url);
+      if (script.length > 0) {
+        info->SetString("doc_host", CefString(&parts.host));
+        info->SetString("doc_script", script.UTF8String);
+      }
+    }
+  }
+  return info;
+}
+
 bool IsEphemeralPath(const std::string& path) {
   return path.empty() || path[0] != '/';
 }
@@ -1279,15 +1303,34 @@ class BrowserApp : public CefApp, public CefBrowserProcessHandler {
     AppendToListSwitch(command_line, "enable-features", "MemoryPurgeOnFreeze");
     AppendToListSwitch(command_line, "enable-features",
                        "MemoryCacheStrongReference:"
-                       "memory_cache_strong_ref_total_size_threshold/25165824");
+                       "memory_cache_strong_ref_total_size_threshold/50331648");
     AppendToListSwitch(command_line, "enable-features",
                        "ReclaimPrepaintTilesWhenIdle,ReclaimOldPrepaintTiles");
     AppendToListSwitch(command_line, "enable-features",
                        "NetworkServiceInProcess2");
+    AppendToListSwitch(
+        command_line, "enable-features",
+        "ThrottleUnimportantFrameTimers,ThrottleUnimportantFrameRate,"
+        "ThrottleRepeatedNoDamageFrames,AlignWakeUps,TimerSlackMac,"
+        "InvisibleSVGAnimationThrottling,V8SingleThreadedGCInBackground,"
+        "RestrictThreadPoolInBackground,"
+        "IsolatesPriorityBestEffortWhenHidden,OnBeginFrameThrottleVideo,"
+        "SingleVideoFrameRateThrottling");
+    AppendDefaultSwitch(command_line, "disk-cache-size", "536870912");
+    AppendDefaultSwitch(command_line, "disable-component-update");
+    AppendDefaultSwitch(command_line, "disable-domain-reliability");
+    AppendDefaultSwitch(command_line, "disable-breakpad");
+    AppendDefaultSwitch(command_line, "metrics-recording-only");
     command_line->AppendSwitch("disable-chrome-login-prompt");
-    AppendToListSwitch(command_line, "disable-features",
-                       "SpareRendererForSitePerProcess,OptimizationHints,"
-                       "AudioServiceOutOfProcess,Prerender2,WebPayments");
+    AppendToListSwitch(
+        command_line, "disable-features",
+        "SpareRendererForSitePerProcess,OptimizationHints,"
+        "OptimizationGuideModelDownloading,OptimizationHintsFetching,"
+        "OptimizationTargetPrediction,SegmentationPlatform,"
+        "AutofillServerCommunication,MediaRouter,DialMediaRouteProvider,"
+        "LiveCaption,Translate,BrowsingTopics,InterestGroupStorage,"
+        "PrivacySandboxAdsAPIsOverride,AudioServiceOutOfProcess,Prerender2,"
+        "WebPayments");
 
     if (g_pipe_write >= 0) {
       command_line->AppendSwitch("remote-debugging-pipe");
@@ -1536,16 +1579,23 @@ class PopupMedia : public CefDevToolsMessageObserver {
  public:
   using Then = std::function<void(NSDictionary* result)>;
 
-  static void Start(CefRefPtr<CefBrowser> browser) {
+  static CefRefPtr<PopupMedia> Ensure(CefRefPtr<CefBrowser> browser) {
+    if (CefRefPtr<PopupMedia> existing = For(browser)) {
+      return existing;
+    }
     CefRefPtr<PopupMedia> media(new PopupMedia);
-    CefRefPtr<CefBrowserHost> host = browser->GetHost();
-    media->registration_ = host->AddDevToolsMessageObserver(media);
     All()[browser->GetIdentifier()] = media;
-    host->ExecuteDevToolsMethod(0, "Page.enable", nullptr);
-    CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
-    params->SetString("source", MediaShim());
-    host->ExecuteDevToolsMethod(0, "Page.addScriptToEvaluateOnNewDocument",
-                                params);
+    return media;
+  }
+
+  void StartWorkers(CefRefPtr<CefBrowser> browser) {
+    if (workers_started_) {
+      return;
+    }
+    workers_started_ = true;
+    CefRefPtr<CefBrowserHost> host = browser->GetHost();
+    registration_ = host->AddDevToolsMessageObserver(this);
+    CefRefPtr<PopupMedia> media(this);
     media->Send(browser, "Target.setAutoAttach", kAutoAttachFrames, "",
                 nullptr);
     media->Send(browser, "Target.getTargetInfo", "", "",
@@ -1734,6 +1784,7 @@ class PopupMedia : public CefDevToolsMessageObserver {
   CodecDelivery codec_;
   std::map<int, Then> then_;
   std::map<std::string, int> own_attaches_;
+  bool workers_started_ = false;
   int next_id_ = 1500000000;
 
   IMPLEMENT_REFCOUNTING(PopupMedia);
@@ -1807,6 +1858,7 @@ class AuxiliaryClient : public BaseClient,
                      CefRefPtr<CefDictionaryValue>& extra_info,
                      bool* no_javascript_access) override {
     windowInfo.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+    extra_info = BrowserExtraInfo(target_url.ToString());
     ReleasePopupWait(browser);
     return false;
   }
@@ -1814,9 +1866,6 @@ class AuxiliaryClient : public BaseClient,
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     g_browser_count++;
     g_auxiliary.push_back(browser);
-    if (popups_ && g_convert_video && !MediaShim().empty()) {
-      PopupMedia::Start(browser);
-    }
   }
 
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
@@ -1833,12 +1882,18 @@ class AuxiliaryClient : public BaseClient,
                         const CefString& source,
                         int line) override {
     std::string text = message.ToString();
+    bool workers = text == kMediaWorkersRequest;
     bool request = text == kCodecRequest;
-    if (!request && text.rfind(kCodecFramePrefix, 0) != 0) {
+    if (!workers && !request && text.rfind(kCodecFramePrefix, 0) != 0) {
       return false;
     }
-    if (CefRefPtr<PopupMedia> media = PopupMedia::For(browser)) {
-      if (request) {
+    if (!g_convert_video || MediaShim().empty()) {
+      return true;
+    }
+    if (CefRefPtr<PopupMedia> media = PopupMedia::Ensure(browser)) {
+      if (workers) {
+        media->StartWorkers(browser);
+      } else if (request) {
         media->codec().Requested(browser);
       } else {
         media->codec().Answered(browser,
@@ -1855,10 +1910,6 @@ class AuxiliaryClient : public BaseClient,
       return;
     }
     PopupMedia::For(browser)->codec().Reset();
-    std::string url = frame->GetURL().ToString();
-    if (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0) {
-      frame->ExecuteJavaScript(MediaShim(), "", 0);
-    }
   }
 
  private:
@@ -2152,9 +2203,6 @@ class WebClient : public BaseClient,
   explicit WebClient(MBWebView* view)
       : view_(view), created_(CFAbsoluteTimeGetCurrent()) {}
 
-  void DeferFirstLoad(const std::string& url) { deferred_url_ = url; }
-  void CancelDeferredLoad() { deferred_url_.clear(); }
-
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
@@ -2241,6 +2289,7 @@ class WebClient : public BaseClient,
     }
     if (target_disposition == CEF_WOD_NEW_PICTURE_IN_PICTURE) {
       windowInfo.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+      extra_info = BrowserExtraInfo(target_url.ToString());
       ReleasePopupWait(browser);
       MBWebView* view = view_;
       if ([view.delegate
@@ -2272,6 +2321,7 @@ class WebClient : public BaseClient,
       return true;
     }
     windowInfo.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+    extra_info = BrowserExtraInfo(target_url.ToString());
     ReleasePopupWait(browser);
     MBWebView* view = view_;
     bool tab = OpensElsewhere(target_disposition);
@@ -2380,57 +2430,15 @@ class WebClient : public BaseClient,
     [popup enginePopupAborted];
   }
 
-  void EnablePage(CefRefPtr<CefBrowser> browser) {
-    if (!page_enabled_) {
-      page_enabled_ = browser->GetHost()->ExecuteDevToolsMethod(
-                          0, "Page.enable", nullptr) != 0;
+  void EnsureDevTools(CefRefPtr<CefBrowser> browser) {
+    if (!devtools_ && browser) {
+      devtools_ = browser->GetHost()->AddDevToolsMessageObserver(this);
     }
   }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
-    devtools_ = browser->GetHost()->AddDevToolsMessageObserver(this);
-    if (g_page_script || g_extension_script) {
-      EnablePage(browser);
-    }
-    SyncMediaShim(browser);
+    media_shim_ = g_convert_video && !MediaShim().empty();
     [view_ engineDidCreateBrowser:browser];
-    if (deferred_url_.empty()) {
-      return;
-    }
-    if (!PrepareNewDocument(browser, deferred_url_)) {
-      LoadDeferred(browser);
-      return;
-    }
-    CefRefPtr<WebClient> client(this);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
-                   dispatch_get_main_queue(), ^{
-                     client->LoadDeferred(browser);
-                   });
-  }
-
-  void LoadDeferred(CefRefPtr<CefBrowser> browser) {
-    if (closed_ || deferred_url_.empty() || view_.isClosing) {
-      return;
-    }
-    CefRefPtr<CefFrame> main = browser->GetMainFrame();
-    if (!main) {
-      return;
-    }
-    prepared_url_ = deferred_url_;
-    deferred_url_.clear();
-    if (prepared_url_.rfind("chrome-extension://", 0) == 0) {
-      main->LoadURL(prepared_url_);
-      return;
-    }
-    NSData* json =
-        [NSJSONSerialization dataWithJSONObject:@[ @(prepared_url_.c_str()) ]
-                                        options:0
-                                          error:nil];
-    NSString* array = [[NSString alloc] initWithData:json
-                                            encoding:NSUTF8StringEncoding];
-    NSString* script =
-        [NSString stringWithFormat:@"location.replace(%@[0])", array];
-    main->ExecuteJavaScript(script.UTF8String, "", 0);
   }
 
   bool DoClose(CefRefPtr<CefBrowser> browser) override {
@@ -2441,7 +2449,6 @@ class WebClient : public BaseClient,
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     closed_ = true;
     DismissHangSheet();
-    CancelDeferredLoad();
     [view_ engineDidCloseBrowser];
     BrowserGone();
   }
@@ -2449,7 +2456,7 @@ class WebClient : public BaseClient,
   void OnAddressChange(CefRefPtr<CefBrowser> browser,
                        CefRefPtr<CefFrame> frame,
                        const CefString& url) override {
-    if (frame->IsMain() && deferred_url_.empty()) {
+    if (frame->IsMain()) {
       MBWebView* view = view_;
       [view.delegate webView:view didChangeURL:ToNS(url)];
       [view engineSecurityMayHaveChanged];
@@ -2458,9 +2465,6 @@ class WebClient : public BaseClient,
 
   void OnTitleChange(CefRefPtr<CefBrowser> browser,
                      const CefString& title) override {
-    if (!deferred_url_.empty()) {
-      return;
-    }
     MBWebView* view = view_;
     [view.delegate webView:view didChangeTitle:ToNS(title)];
   }
@@ -2510,6 +2514,14 @@ class WebClient : public BaseClient,
                        : nil;
       if (reply.length > 0) {
         main->ExecuteJavaScript(reply.UTF8String, "", 0);
+      }
+      return true;
+    }
+    if (text == kMediaWorkersRequest) {
+      if (media_shim_ && !following_workers_) {
+        EnsureDevTools(browser);
+        UpdateAutoAttach(browser);
+        FollowWorkers(browser, "");
       }
       return true;
     }
@@ -2646,7 +2658,6 @@ class WebClient : public BaseClient,
                    CefRefPtr<CefFrame> frame,
                    TransitionType transition_type) override {
     if (!frame->IsMain()) {
-      frame->ExecuteJavaScript(kPiPObserverScript, "", 0);
       std::string url = frame->GetURL().ToString();
       if (!g_form_script.empty() &&
           (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0)) {
@@ -2657,7 +2668,6 @@ class WebClient : public BaseClient,
       return;
     }
     [view_ engineSetVideoPiP:NO backToTab:NO];
-    frame->ExecuteJavaScript(kPiPObserverScript, "", 0);
     frame_tokens_.clear();
     blocked_ = 0;
     [view_ engineSetBlockedCount:0];
@@ -2670,14 +2680,12 @@ class WebClient : public BaseClient,
       NSLog(@"load start %s after %.0f ms", url.c_str(),
             (CFAbsoluteTimeGetCurrent() - created_) * 1000);
     }
-    NSString* script = DocumentScriptFor(url);
-    if (script.length > 0) {
-      frame->ExecuteJavaScript(script.UTF8String, "", 0);
+    if (!pending_doc_script_.empty() && pending_doc_url_ == url) {
+      frame->ExecuteJavaScript(pending_doc_script_, "", 0);
+      pending_doc_script_.clear();
+      pending_doc_url_.clear();
     }
     bool web = url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0;
-    if (web && media_shim_ && media_script_.empty()) {
-      frame->ExecuteJavaScript(MediaShim(), "", 0);
-    }
     form_token_.clear();
     if (web && !g_form_script.empty()) {
       InjectForms(frame, form_token_);
@@ -2832,13 +2840,37 @@ class WebClient : public BaseClient,
       cert_error_ = {};
       SyncMediaShim(browser);
       std::string url = request->GetURL().ToString();
-      if (url == prepared_url_) {
-        prepared_url_.clear();
-      } else if (deferred_url_.empty()) {
-        PrepareNewDocument(browser, url);
-      }
+      PrepareDocScript(browser, url);
     }
     return false;
+  }
+
+  void PrepareDocScript(CefRefPtr<CefBrowser> browser, const std::string& url) {
+    pending_doc_url_.clear();
+    pending_doc_script_.clear();
+    CefURLParts parts;
+    if (!CefParseURL(url, parts)) {
+      return;
+    }
+    std::string scheme = CefString(&parts.scheme).ToString();
+    if (scheme != "http" && scheme != "https" && scheme != "chrome-extension") {
+      return;
+    }
+    NSString* script = DocumentScriptFor(url);
+    std::string code = script.length > 0 ? script.UTF8String : "";
+    std::string host = CefString(&parts.host).ToString();
+    if (CefRefPtr<CefFrame> main = browser->GetMainFrame()) {
+      CefRefPtr<CefProcessMessage> msg =
+          CefProcessMessage::Create("mbga.docScript");
+      CefRefPtr<CefListValue> args = msg->GetArgumentList();
+      args->SetString(0, host);
+      args->SetString(1, code);
+      main->SendProcessMessage(PID_RENDERER, msg);
+    }
+    if (!code.empty()) {
+      pending_doc_url_ = url;
+      pending_doc_script_ = std::move(code);
+    }
   }
 
   bool OpenExternally(CefRefPtr<CefBrowser> browser, const CefString& url) {
@@ -2874,58 +2906,6 @@ class WebClient : public BaseClient,
     return true;
   }
 
-  bool PrepareNewDocument(CefRefPtr<CefBrowser> browser, const CefString& url) {
-    CefURLParts parts;
-    if (!CefParseURL(url, parts)) {
-      return false;
-    }
-    std::string scheme = CefString(&parts.scheme).ToString();
-    if (scheme != "http" && scheme != "https" && scheme != "chrome-extension") {
-      return false;
-    }
-    CefRefPtr<CefBrowserHost> host = browser->GetHost();
-    RemoveDocumentScript(host, document_script_);
-    document_script_.clear();
-    if (pending_add_ != 0) {
-      stale_adds_.insert(pending_add_);
-      pending_add_ = 0;
-    }
-    NSString* script = DocumentScriptFor(url.ToString());
-    if (script.length == 0) {
-      return false;
-    }
-    NSData* host_json = [NSJSONSerialization
-        dataWithJSONObject:@[ ToNS(CefString(&parts.host)) ]
-                   options:0
-                     error:nil];
-    NSString* host_array = [[NSString alloc] initWithData:host_json
-                                                 encoding:NSUTF8StringEncoding];
-    NSString* guarded =
-        [NSString stringWithFormat:
-                      @"if(window===window.top&&location.hostname===%@[0]){%@}",
-                      host_array, script];
-    CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
-    params->SetString("source", guarded.UTF8String);
-    pending_add_ = host->ExecuteDevToolsMethod(
-        0, "Page.addScriptToEvaluateOnNewDocument", params);
-    if (DebugEvents()) {
-      NSLog(@"page script for %s registered as message %d (%lu bytes)",
-            url.ToString().c_str(), pending_add_, (unsigned long)script.length);
-    }
-    return pending_add_ != 0;
-  }
-
-  void RemoveDocumentScript(CefRefPtr<CefBrowserHost> host,
-                            const std::string& identifier) {
-    if (identifier.empty()) {
-      return;
-    }
-    CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
-    params->SetString("identifier", identifier);
-    host->ExecuteDevToolsMethod(0, "Page.removeScriptToEvaluateOnNewDocument",
-                                params);
-  }
-
   void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser,
                               int message_id,
                               bool success,
@@ -2950,39 +2930,13 @@ class WebClient : public BaseClient,
                : nullptr);
       return;
     }
-    bool stale = stale_adds_.erase(message_id) > 0;
-    if (DebugEvents()) {
-      NSLog(@"devtools result %d success=%d: %.*s", message_id, success,
-            (int)result_size, (const char*)result);
-    }
-    if (!stale && message_id == pending_add_ && !success) {
-      pending_add_ = 0;
-      LoadDeferred(browser);
-      return;
-    }
-    if (!success || (!stale && message_id != pending_add_)) {
-      return;
-    }
-    CefRefPtr<CefValue> value =
-        CefParseJSON(result, result_size, JSON_PARSER_RFC);
-    std::string identifier =
-        value && value->GetType() == VTYPE_DICTIONARY
-            ? value->GetDictionary()->GetString("identifier").ToString()
-            : "";
-    if (stale) {
-      RemoveDocumentScript(browser->GetHost(), identifier);
-    } else {
-      pending_add_ = 0;
-      document_script_ = identifier;
-      LoadDeferred(browser);
-    }
   }
 
   bool OnDevToolsMessage(CefRefPtr<CefBrowser> browser,
                          const void* message,
                          size_t message_size) override {
     static const char kAttached[] = "Target.attachedToTarget";
-    if (session_replies_.empty() && !following_frames_ && !media_shim_ &&
+    if (session_replies_.empty() && !following_frames_ && !following_workers_ &&
         shim_workers_.empty() &&
         !memmem(message, message_size, kAttached, strlen(kAttached))) {
       return false;
@@ -3119,14 +3073,18 @@ class WebClient : public BaseClient,
     if (following_frames_) {
       return;
     }
+    EnsureDevTools(browser);
     following_frames_ = true;
     UpdateAutoAttach(browser);
   }
 
   void UpdateAutoAttach(CefRefPtr<CefBrowser> browser) {
-    bool attach = following_frames_ || media_shim_;
+    bool attach = following_frames_ || following_workers_;
     if (!attach && !auto_attached_) {
       return;
+    }
+    if (attach) {
+      EnsureDevTools(browser);
     }
     auto_attached_ = attach;
     CallRaw(browser, "Target.setAutoAttach",
@@ -3136,6 +3094,7 @@ class WebClient : public BaseClient,
   }
 
   void FollowWorkers(CefRefPtr<CefBrowser> browser, const std::string& target) {
+    EnsureDevTools(browser);
     CefRefPtr<WebClient> client(this);
     if (target.empty()) {
       if (following_workers_) {
@@ -3188,29 +3147,18 @@ class WebClient : public BaseClient,
       return;
     }
     media_shim_ = wanted;
-    if (!wanted) {
-      RemoveDocumentScript(browser->GetHost(), media_script_);
-      media_script_.clear();
-      UpdateAutoAttach(browser);
-      UnfollowWorkers(browser);
-      return;
+    if (CefRefPtr<CefFrame> main = browser->GetMainFrame()) {
+      CefRefPtr<CefProcessMessage> msg =
+          CefProcessMessage::Create("mbga.mediaShim");
+      CefRefPtr<CefListValue> args = msg->GetArgumentList();
+      args->SetBool(0, wanted);
+      args->SetString(1, wanted ? MediaShim() : "");
+      main->SendProcessMessage(PID_RENDERER, msg);
     }
-    EnablePage(browser);
-    CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
-    params->SetString("source", MediaShim());
-    CefRefPtr<WebClient> client(this);
-    Call(browser, "Page.addScriptToEvaluateOnNewDocument", params,
-         [client, browser](CefRefPtr<CefDictionaryValue> result) {
-           std::string identifier =
-               result ? result->GetString("identifier").ToString() : "";
-           if (client->media_shim_) {
-             client->media_script_ = identifier;
-           } else {
-             client->RemoveDocumentScript(browser->GetHost(), identifier);
-           }
-         });
-    UpdateAutoAttach(browser);
-    FollowWorkers(browser, "");
+    if (!wanted) {
+      UnfollowWorkers(browser);
+      UpdateAutoAttach(browser);
+    }
   }
 
   void AddMediaShim(CefRefPtr<CefBrowser> browser, const std::string& session) {
@@ -3242,6 +3190,7 @@ class WebClient : public BaseClient,
                      const std::string& params,
                      const std::string& session,
                      RawReply done) {
+    EnsureDevTools(browser);
     int message_id = next_session_message_++;
     std::string message = "{\"id\":" + std::to_string(message_id) +
                           ",\"method\":\"" + method + "\"";
@@ -3273,6 +3222,7 @@ class WebClient : public BaseClient,
                      const std::string& params,
                      const std::string& session,
                      RawReply done) {
+    EnsureDevTools(browser);
     int message_id = next_session_message_++;
     NSMutableDictionary* message = [@{
       @"id" : @(message_id),
@@ -3377,6 +3327,7 @@ class WebClient : public BaseClient,
             const std::string& method,
             CefRefPtr<CefDictionaryValue> params,
             Reply done = nullptr) {
+    EnsureDevTools(browser);
     int id = browser->GetHost()->ExecuteDevToolsMethod(0, method, params);
     if (id == 0) {
       if (done) {
@@ -3391,6 +3342,7 @@ class WebClient : public BaseClient,
                const std::string& method,
                const std::string& params,
                RawReply done) {
+    EnsureDevTools(browser);
     CefRefPtr<CefDictionaryValue> args;
     if (!params.empty()) {
       CefRefPtr<CefValue> value = CefParseJSON(params, JSON_PARSER_RFC);
@@ -3531,12 +3483,35 @@ class WebClient : public BaseClient,
             ConverterWorkerHandlerFor(request)) {
       return worker;
     }
-    if (!g_request_filter_enabled || !g_request_filter || is_download) {
+    if (!g_request_filter_enabled || is_download) {
       return nullptr;
     }
     const char* kind = RequestKind(request->GetResourceType());
     CefRefPtr<CefFrame> main = browser->GetMainFrame();
     if (!kind || !main) {
+      return nullptr;
+    }
+    if (g_use_fast_filter.load(std::memory_order_relaxed)) {
+      std::string url = request->GetURL().ToString();
+      std::string page = main->GetURL().ToString();
+      std::string source = frame && frame->IsValid() && !frame->IsMain()
+                               ? frame->GetURL().ToString()
+                               : std::string();
+      if (source.empty()) {
+        source =
+            request_initiator.empty() ? page : request_initiator.ToString();
+      }
+      std::string method = request->GetMethod().ToString();
+      return mbga_core_should_block(
+                 reinterpret_cast<const uint8_t*>(url.data()), url.size(),
+                 reinterpret_cast<const uint8_t*>(source.data()), source.size(),
+                 reinterpret_cast<const uint8_t*>(page.data()), page.size(),
+                 reinterpret_cast<const uint8_t*>(kind), strlen(kind),
+                 reinterpret_cast<const uint8_t*>(method.data()), method.size())
+                 ? this
+                 : nullptr;
+    }
+    if (!g_request_filter) {
       return nullptr;
     }
     NSString* page = ToNS(main->GetURL());
@@ -4036,15 +4011,10 @@ class WebClient : public BaseClient,
   std::vector<std::string> extension_items_;
   NSDictionary* menu_context_ = nil;
   CefRefPtr<CefRegistration> devtools_;
-  std::string document_script_;
-  std::string deferred_url_;
   std::atomic<bool> closed_{false};
   std::vector<std::string> favicon_urls_;
   std::map<int, __weak MBWebView*> pending_popups_;
   CFAbsoluteTime created_;
-  std::string prepared_url_;
-  int pending_add_ = 0;
-  std::set<int> stale_adds_;
   std::atomic<NSUInteger> blocked_{0};
   std::atomic<bool> report_pending_{false};
   NSUInteger console_errors_ = 0;
@@ -4069,7 +4039,6 @@ class WebClient : public BaseClient,
   bool inspector_picks_ = false;
   std::map<int, RawReply> session_replies_;
   int next_session_message_ = 1000000000;
-  bool page_enabled_ = false;
   bool network_enabled_ = false;
   bool media_shim_ = false;
   bool auto_attached_ = false;
@@ -4077,7 +4046,8 @@ class WebClient : public BaseClient,
   std::vector<std::string> worker_sessions_;
   std::map<std::string, std::string> shim_workers_;
   std::map<std::string, int> own_attaches_;
-  std::string media_script_;
+  std::string pending_doc_url_;
+  std::string pending_doc_script_;
   CodecDelivery codec_;
 
   IMPLEMENT_REFCOUNTING(WebClient);
@@ -4481,6 +4451,10 @@ class CookieKeys : public CefCookieVisitor {
   g_request_filter_enabled = enabled;
 }
 
++ (void)setUsesFastRequestFilter:(BOOL)fast {
+  g_use_fast_filter = fast;
+}
+
 + (void)setFormScript:(NSString*)script {
   g_form_script = script.UTF8String;
 }
@@ -4798,15 +4772,8 @@ class CookieKeys : public CefCookieVisitor {
   settings.background_color = 0xFFFFFFFF;
 
   std::string start = url.UTF8String;
-  bool web = [url hasPrefix:@"https://"] || [url hasPrefix:@"http://"];
-  bool extension = [url hasPrefix:@"chrome-extension://"];
-  if ((g_request_filter_enabled && g_page_script && web &&
-       (!g_early_script || g_early_script(url))) ||
-      (g_extension_script && extension)) {
-    _client->DeferFirstLoad(start);
-    start = "about:blank";
-  }
-  if (!CefBrowserHost::CreateBrowser(info, _client, start, settings, nullptr,
+  CefRefPtr<CefDictionaryValue> extra_info = BrowserExtraInfo(start);
+  if (!CefBrowserHost::CreateBrowser(info, _client, start, settings, extra_info,
                                      ContextForPath(profilePath.UTF8String))) {
     _closing = YES;
     [g_views removeObject:self];
@@ -5753,7 +5720,6 @@ class CookieKeys : public CefCookieVisitor {
     _browser->GetHost()->CloseBrowser(true);
     [self scheduleCloseFallback];
   } else if (_pendingURL) {
-    _client->CancelDeferredLoad();
     [self loadURL:_pendingURL];
     _pendingURL = nil;
   }

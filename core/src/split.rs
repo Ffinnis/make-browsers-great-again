@@ -268,8 +268,9 @@ impl BrowserCore {
         let mut inner = self.lock();
         if !inner.state.is_ephemeral_tab(id) {
             if let Some(profile) = inner.state.profile_of_tab(id) {
-                inner.history.record(profile, &url, now_ms());
-                inner.history_dirty = true;
+                if inner.history.record(profile, &url, now_ms()) {
+                    inner.history_dirty = true;
+                }
             }
         }
         Some(id)

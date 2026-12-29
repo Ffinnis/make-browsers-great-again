@@ -146,8 +146,14 @@ fn sleeping_can_be_turned_off_but_memory_pressure_still_sleeps() {
         ids.push(id);
     }
     assert!(s.collect_sleepers(u64::MAX / 2, Pressure::Normal).is_empty());
-    assert_eq!(s.collect_sleepers(100, Pressure::Warning).len(), 39 - 12);
-    assert_eq!(s.collect_sleepers(100, Pressure::Critical).len(), 12);
+    assert!(s.collect_sleepers(100, Pressure::Warning).is_empty(), "recently used tabs stay awake under warning");
+    let after_idle = model::LIMIT_MIN_IDLE_MS + 100;
+    assert_eq!(s.collect_sleepers(after_idle, Pressure::Warning).len(), 39 - 12);
+    assert!(
+        s.collect_sleepers(after_idle + 1_000, Pressure::Warning).is_empty(),
+        "warning settles before sleeping more"
+    );
+    assert_eq!(s.collect_sleepers(after_idle + model::LIMIT_SETTLE_MS, Pressure::Critical).len(), 12);
 }
 
 #[test]
@@ -943,25 +949,27 @@ fn idle_today_tabs_are_archived_by_policy_and_restorable() {
 
 #[test]
 fn blocker_cancels_matching_requests_except_on_allowed_sites() {
-    let mut b = blocker::Blocker::from_rules(
+    let b = blocker::Blocker::from_rules(
         "||ads.example.net^\n||tracker.example.org^$third-party\nnews.example.com##.ad-slot\n",
     );
     let page = "https://news.example.com/story";
     assert!(b.should_block("https://ads.example.net/banner.js", page, page, "script", "GET"));
+    assert!(b.should_block("https://ads.example.net/banner.js", page, page, "script", "GET"));
     assert!(b.should_block("https://tracker.example.org/p.gif", page, page, "image", "GET"));
     assert!(!b.should_block("https://cdn.example.com/app.js", page, page, "script", "GET"));
     assert!(b.page_script(page).contains(".ad-slot{display:none!important}"));
-    b.allowed.insert("news.example.com".into());
+    assert!(b.page_script(page).contains(".ad-slot{display:none!important}"));
+    b.set_allowed(["news.example.com".into()]);
     assert!(!b.should_block("https://ads.example.net/banner.js", page, page, "script", "GET"));
     assert!(b.page_script(page).is_empty());
-    b.allowed.clear();
-    b.enabled = false;
+    b.set_allowed([]);
+    b.set_enabled(false);
     assert!(!b.should_block("https://ads.example.net/banner.js", page, page, "script", "GET"));
 }
 
 #[test]
 fn blocker_matches_the_requesting_frame_and_method_but_allows_sites_by_page() {
-    let mut b =
+    let b =
         blocker::Blocker::from_rules("||m.stripe.com^$domain=~stripe.network\n||tracker.example.org^$method=post\n");
     let page = "https://shop.example/";
     let frame = "https://m.stripe.network/inner.html";
@@ -971,8 +979,42 @@ fn blocker_matches_the_requesting_frame_and_method_but_allows_sites_by_page() {
     assert!(!b.should_block(stripe, frame, page, "xmlhttprequest", "POST"));
     assert!(!b.should_block(tracker, frame, page, "xmlhttprequest", "GET"));
     assert!(b.should_block(tracker, frame, page, "xmlhttprequest", "POST"));
-    b.allowed.insert("shop.example".into());
+    b.set_allowed(["shop.example".into()]);
     assert!(!b.should_block(tracker, frame, page, "xmlhttprequest", "POST"));
+}
+
+#[test]
+fn unchanged_page_report_does_not_mark_state_dirty_or_bump_revision() {
+    let dir = temp_dir("page-report-dirty");
+    let core = BrowserCore::new(dir.clone());
+    let sp = core.snapshot().spaces[0].id;
+    let tab = core.open_tab(sp, "https://example.com".into(), true).unwrap();
+    assert!(core.persist());
+    let rev = core.revision();
+    core.set_page_report(tab, 0.0, false);
+    assert_eq!(core.revision(), rev);
+    assert!(!core.lock().dirty);
+    core.set_page_report(tab, 240.0, true);
+    assert_eq!(core.revision(), rev);
+    assert!(core.lock().dirty);
+    assert!(core.persist());
+    core.set_page_report(tab, 240.4, true);
+    assert!(!core.lock().dirty);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn freezing_can_be_disabled_and_idle_today_respects_recent_use() {
+    let hour = 3_600_000;
+    let mut s = State::new_default();
+    let sp = home(&s);
+    s.policy.freeze_after_secs = 0;
+    let tab = s.open_tab(sp, "https://example.com", false, 0).unwrap();
+    s.open_tab(sp, "https://front.example.com", true, 0).unwrap();
+    s.set_live(tab, true, 0);
+    assert!(s.collect_freezers(30 * hour).is_empty());
+    s.note_use(tab, 29 * hour);
+    assert!(s.idle_today(sp, 24, 30 * hour).is_empty());
 }
 
 #[test]

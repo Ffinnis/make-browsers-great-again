@@ -14,8 +14,52 @@ pub mod split;
 use model::{Container, Id, Node, Pressure, State, Tab};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+type SharedBlocker = Arc<RwLock<Arc<blocker::Blocker>>>;
+
+static FAST_BLOCKER: OnceLock<RwLock<Option<SharedBlocker>>> = OnceLock::new();
+
+fn fast_blocker_slot() -> &'static RwLock<Option<SharedBlocker>> {
+    FAST_BLOCKER.get_or_init(|| RwLock::new(None))
+}
+
+#[allow(unsafe_code, clippy::missing_safety_doc)]
+#[no_mangle]
+pub unsafe extern "C" fn mbga_core_should_block(
+    url: *const u8,
+    url_len: usize,
+    source: *const u8,
+    source_len: usize,
+    page: *const u8,
+    page_len: usize,
+    kind: *const u8,
+    kind_len: usize,
+    method: *const u8,
+    method_len: usize,
+) -> bool {
+    let slot = fast_blocker_slot().read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let Some(shared) = slot else {
+        return false;
+    };
+    let blocker = shared.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let slice = |ptr: *const u8, len: usize| -> &str {
+        if ptr.is_null() || len == 0 {
+            return "";
+        }
+        // SAFETY: Caller passes valid UTF-8 byte pointers and lengths for the duration of the call.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        std::str::from_utf8(bytes).unwrap_or("")
+    };
+    blocker.should_block(
+        slice(url, url_len),
+        slice(source, source_len),
+        slice(page, page_len),
+        slice(kind, kind_len),
+        slice(method, method_len),
+    )
+}
 
 #[derive(uniffi::Record, Clone, Debug, PartialEq)]
 pub struct TabInfo {
@@ -75,6 +119,7 @@ pub struct Snapshot {
     pub profiles: Vec<ProfileInfo>,
     pub sleep_after_secs: u64,
     pub max_live_tabs: u32,
+    pub freeze_after_secs: u64,
     pub strict_site_isolation: bool,
     pub can_reopen: bool,
     pub block_ads: bool,
@@ -282,7 +327,8 @@ struct Inner {
 #[derive(uniffi::Object)]
 pub struct BrowserCore {
     inner: Mutex<Inner>,
-    blocker: RwLock<blocker::Blocker>,
+    persist_lock: Mutex<()>,
+    blocker: SharedBlocker,
 }
 
 pub(crate) fn to_u32(n: usize) -> u32 {
@@ -299,7 +345,10 @@ const DOWNLOADS_FILE: &str = "downloads.json";
 const PASSWORDS_FILE: &str = "passwords.json";
 
 fn load_history(dir: &Path) -> history::History {
-    fs::read(dir.join(HISTORY_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut history: history::History =
+        fs::read(dir.join(HISTORY_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    history.prepare();
+    history
 }
 
 fn load_downloads(dir: &Path) -> downloads::Downloads {
@@ -310,12 +359,9 @@ fn load_passwords(dir: &Path) -> passwords::Store {
     fs::read(dir.join(PASSWORDS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn write_atomic(dir: &Path, name: &str, value: &impl serde::Serialize) -> bool {
-    let Ok(json) = serde_json::to_vec(value) else {
-        return false;
-    };
+fn write_bytes_atomic(dir: &Path, name: &str, bytes: &[u8]) -> bool {
     let tmp = dir.join(format!("{name}.tmp"));
-    fs::write(&tmp, json).is_ok() && private(&tmp, name) && fs::rename(&tmp, dir.join(name)).is_ok()
+    fs::write(&tmp, bytes).is_ok() && private(&tmp, name) && fs::rename(&tmp, dir.join(name)).is_ok()
 }
 
 fn private(path: &Path, name: &str) -> bool {
@@ -470,7 +516,8 @@ impl BrowserCore {
                 passwords_dirty: false,
                 password_key: None,
             }),
-            blocker: RwLock::new(blocker),
+            persist_lock: Mutex::new(()),
+            blocker: Arc::new(RwLock::new(Arc::new(blocker))),
         })
     }
 
@@ -525,6 +572,7 @@ impl BrowserCore {
             profiles,
             sleep_after_secs: s.policy.sleep_after_secs,
             max_live_tabs: s.policy.max_live_tabs,
+            freeze_after_secs: s.policy.freeze_after_secs,
             strict_site_isolation: s.policy.strict_site_isolation,
             can_reopen: !s.closed.is_empty(),
             block_ads: s.block_ads,
@@ -610,8 +658,9 @@ impl BrowserCore {
         let mut inner = self.lock();
         if !inner.state.is_ephemeral_tab(id) {
             if let Some(profile) = inner.state.profile_of_tab(id) {
-                inner.history.record(profile, &url, now_ms());
-                inner.history_dirty = true;
+                if inner.history.record(profile, &url, now_ms()) {
+                    inner.history_dirty = true;
+                }
             }
         }
         Some(id)
@@ -639,13 +688,16 @@ impl BrowserCore {
                 return;
             };
             let page = inner.state.tabs[&id].url.clone();
+            let mut history_changed = false;
             if url_changed {
-                inner.history.record(profile, &page, now_ms());
+                history_changed |= inner.history.record(profile, &page, now_ms());
             }
             if let Some(title) = title.filter(|t| !t.is_empty()) {
-                inner.history.set_title(profile, &page, &title);
+                history_changed |= inner.history.set_title(profile, &page, &title);
             }
-            inner.history_dirty = true;
+            if history_changed {
+                inner.history_dirty = true;
+            }
         }
     }
 
@@ -841,7 +893,15 @@ impl BrowserCore {
     }
 
     pub fn record_navigation(&self, id: u64, url: String, back: Vec<String>, forward: Vec<String>) {
-        self.page_of(id, |p| p.record(&url, back, forward));
+        let mut inner = self.lock();
+        if let Some(tab) = inner.state.tabs.get_mut(&id) {
+            let before_back = tab.page.back.clone();
+            let before_forward = tab.page.forward.clone();
+            tab.page.record(&url, back, forward);
+            if tab.page.back != before_back || tab.page.forward != before_forward {
+                inner.dirty = true;
+            }
+        }
     }
 
     pub fn restored_nav(&self, id: u64) -> RestoredNav {
@@ -861,10 +921,15 @@ impl BrowserCore {
     }
 
     pub fn set_page_report(&self, id: u64, scroll_y: f64, editing: bool) {
-        self.page_of(id, |p| {
-            p.scroll_y = scroll_y;
-            p.editing = editing;
-        });
+        let mut inner = self.lock();
+        if let Some(tab) = inner.state.tabs.get_mut(&id) {
+            let scroll_changed = (tab.page.scroll_y - scroll_y).abs() >= 1.0;
+            tab.page.scroll_y = scroll_y;
+            tab.page.editing = editing;
+            if scroll_changed {
+                inner.dirty = true;
+            }
+        }
     }
 
     pub fn take_restored_scroll(&self, id: u64) -> Option<f64> {
@@ -939,6 +1004,11 @@ impl BrowserCore {
         self.load_filters_from_disk(false)
     }
 
+    pub fn register_request_filter(&self) {
+        *fast_blocker_slot().write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::clone(&self.blocker));
+    }
+
     pub fn should_block(
         &self,
         url: String,
@@ -947,36 +1017,35 @@ impl BrowserCore {
         kind: String,
         method: String,
     ) -> bool {
-        self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).should_block(
-            &url,
-            &source_url,
-            &page_url,
-            &kind,
-            &method,
-        )
+        let blocker = self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        blocker.should_block(&url, &source_url, &page_url, &kind, &method)
     }
 
     pub fn needs_early_script(&self, page: String) -> bool {
-        self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).needs_early_script(&page)
+        let blocker = self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        blocker.needs_early_script(&page)
     }
 
     pub fn page_script(&self, page: String) -> String {
-        self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).page_script(&page)
+        let blocker = self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        blocker.page_script(&page)
     }
 
     pub fn cosmetic_reply(&self, page: String, report: String) -> String {
-        self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).cosmetic_reply(&page, &report)
+        let blocker = self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        blocker.cosmetic_reply(&page, &report)
     }
 
     pub fn set_block_ads(&self, enabled: bool) {
         self.mutate(|s, _| s.block_ads = enabled);
         let old = {
-            let mut blocker = self.blocker.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            blocker.enabled = enabled;
+            let mut slot = self.blocker.write().unwrap_or_else(std::sync::PoisonError::into_inner);
             if enabled {
+                slot.set_enabled(true);
                 None
             } else {
-                blocker.unload()
+                let allowed = slot.allowed_snapshot();
+                Some(std::mem::replace(&mut *slot, Arc::new(blocker::Blocker::new(false, allowed))))
             }
         };
         drop(old);
@@ -987,7 +1056,8 @@ impl BrowserCore {
             s.set_ads_allowed(&url, allowed);
             s.ads_allowed.clone()
         });
-        self.blocker.write().unwrap_or_else(std::sync::PoisonError::into_inner).allowed = sites.into_iter().collect();
+        let blocker = self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        blocker.set_allowed(sites);
     }
 
     pub fn set_policy(&self, sleep_after_secs: u64, max_live_tabs: u32) {
@@ -995,6 +1065,17 @@ impl BrowserCore {
             s.policy.sleep_after_secs = if sleep_after_secs == 0 { 0 } else { sleep_after_secs.max(30) };
             s.policy.max_live_tabs = max_live_tabs;
         });
+    }
+
+    pub fn set_freeze_after_secs(&self, freeze_after_secs: u64) {
+        self.mutate(|s, _| {
+            s.policy.freeze_after_secs = if freeze_after_secs == 0 { 0 } else { freeze_after_secs.max(30) };
+        });
+    }
+
+    pub fn note_tab_use(&self, id: u64) {
+        let mut inner = self.lock();
+        inner.state.note_use(id, now_ms());
     }
 
     pub fn collect_sleepers(&self, pressure: MemoryPressure) -> Vec<u64> {
@@ -1298,35 +1379,63 @@ impl BrowserCore {
     }
 
     pub fn persist(&self) -> bool {
-        let mut inner = self.lock();
-        let mut ok = true;
-        if inner.passwords_dirty {
-            if write_atomic(&inner.data_dir, PASSWORDS_FILE, &inner.passwords) {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, passwords_json, history_json, downloads_json, state_json) = {
+            let mut inner = self.lock();
+            let dir = inner.data_dir.clone();
+            let passwords_json = inner.passwords_dirty.then(|| serde_json::to_vec(&inner.passwords).ok());
+            if passwords_json.as_ref().is_some_and(Option::is_some) {
                 inner.passwords_dirty = false;
-            } else {
-                ok = false;
             }
-        }
-        if inner.history_dirty {
-            if write_atomic(&inner.data_dir, HISTORY_FILE, &inner.history) {
+            let history_json = inner.history_dirty.then(|| serde_json::to_vec(&inner.history).ok());
+            if history_json.as_ref().is_some_and(Option::is_some) {
                 inner.history_dirty = false;
-            } else {
-                ok = false;
             }
-        }
-        if inner.downloads_dirty {
-            if write_atomic(&inner.data_dir, DOWNLOADS_FILE, &inner.downloads) {
+            let downloads_json = inner.downloads_dirty.then(|| serde_json::to_vec(&inner.downloads).ok());
+            if downloads_json.as_ref().is_some_and(Option::is_some) {
                 inner.downloads_dirty = false;
-            } else {
+            }
+            let state_json = inner.dirty.then(|| serde_json::to_vec(&*inner.state.persisted()).ok());
+            if state_json.as_ref().is_some_and(Option::is_some) {
+                inner.dirty = false;
+            }
+            (dir, passwords_json, history_json, downloads_json, state_json)
+        };
+        let mut ok = true;
+        let mut failed_passwords = false;
+        let mut failed_history = false;
+        let mut failed_downloads = false;
+        let mut failed_state = false;
+        if let Some(serialized) = passwords_json {
+            if !serialized.is_some_and(|b| write_bytes_atomic(&dir, PASSWORDS_FILE, &b)) {
                 ok = false;
+                failed_passwords = true;
             }
         }
-        if inner.dirty {
-            if write_atomic(&inner.data_dir, STATE_FILE, &*inner.state.persisted()) {
-                inner.dirty = false;
-            } else {
+        if let Some(serialized) = history_json {
+            if !serialized.is_some_and(|b| write_bytes_atomic(&dir, HISTORY_FILE, &b)) {
                 ok = false;
+                failed_history = true;
             }
+        }
+        if let Some(serialized) = downloads_json {
+            if !serialized.is_some_and(|b| write_bytes_atomic(&dir, DOWNLOADS_FILE, &b)) {
+                ok = false;
+                failed_downloads = true;
+            }
+        }
+        if let Some(serialized) = state_json {
+            if !serialized.is_some_and(|b| write_bytes_atomic(&dir, STATE_FILE, &b)) {
+                ok = false;
+                failed_state = true;
+            }
+        }
+        if failed_passwords || failed_history || failed_downloads || failed_state {
+            let mut inner = self.lock();
+            inner.passwords_dirty |= failed_passwords;
+            inner.history_dirty |= failed_history;
+            inner.downloads_dirty |= failed_downloads;
+            inner.dirty |= failed_state;
         }
         ok
     }
@@ -1334,7 +1443,7 @@ impl BrowserCore {
 
 impl BrowserCore {
     fn load_filters_from_disk(&self, compile: bool) -> bool {
-        if !self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).enabled {
+        if !self.blocker.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_enabled() {
             return false;
         }
         let dir = PathBuf::from(self.filter_dir());
@@ -1343,11 +1452,12 @@ impl BrowserCore {
         if !loaded {
             return false;
         }
-        let mut blocker = self.blocker.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        fresh.enabled = blocker.enabled;
-        fresh.allowed = std::mem::take(&mut blocker.allowed);
-        let old = std::mem::replace(&mut *blocker, fresh);
-        drop(blocker);
+        let old = {
+            let mut slot = self.blocker.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            fresh.set_enabled(slot.is_enabled());
+            fresh.set_allowed(slot.allowed_snapshot());
+            std::mem::replace(&mut *slot, Arc::new(fresh))
+        };
         drop(old);
         true
     }

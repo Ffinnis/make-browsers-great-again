@@ -280,7 +280,12 @@ extension TabInfo {
 @MainActor
 final class FaviconCache {
     static let shared = FaviconCache()
-    private let cache = NSCache<NSString, NSImage>()
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 256
+        c.totalCostLimit = 8 * 1024 * 1024
+        return c
+    }()
     private var colors: [String: RGB?] = [:]
     private static let globe: NSImage = {
         let symbol = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)!
@@ -313,7 +318,7 @@ final class FaviconCache {
               ] as CFDictionary)
         else { return nil }
         let image = NSImage(cgImage: decoded, size: NSSize(width: 16, height: 16))
-        cache.setObject(image, forKey: path as NSString)
+        cache.setObject(image, forKey: path as NSString, cost: decoded.bytesPerRow * decoded.height)
         return image
     }
 

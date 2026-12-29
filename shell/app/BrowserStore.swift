@@ -210,6 +210,7 @@ final class BrowserStore: NSObject {
     private(set) var navStates: [UInt64: NavState] = [:]
     private var refreshPending = false
     private var persistTimer: Timer?
+    private nonisolated static let persistQueue = DispatchQueue(label: "dev.mbga.persist", qos: .utility)
     private var toastTimer: Timer?
     private var littleWindows: [UInt64: LittleWindow] = [:]
     private var enteredFullscreenForContent = false
@@ -401,7 +402,9 @@ final class BrowserStore: NSObject {
 
     private func schedulePersist() {
         guard persistTimer?.isValid != true else { return }
-        let timer = Timer(timeInterval: 2, repeats: false) { [core] _ in _ = core.persist() }
+        let timer = Timer(timeInterval: 2, repeats: false) { [core] _ in
+            Self.persistQueue.async { _ = core.persist() }
+        }
         RunLoop.main.add(timer, forMode: .common)
         persistTimer = timer
     }
@@ -425,6 +428,8 @@ final class BrowserStore: NSObject {
         if isFront {
             if spaceID != coreSnapshot.activeSpace { core.setActiveSpace(id: spaceID) }
             if let tabID { core.activateTab(spaceId: spaceID, tabId: tabID) }
+        } else if let tabID {
+            core.noteTabUse(id: tabID)
         }
         refresh()
         if ownView(of: coreSnapshot) != snapshot {
@@ -1062,22 +1067,6 @@ final class BrowserStore: NSObject {
                 for button in buttons { button.isHidden = true }
             }
         }
-    }
-
-    func sleepIdleTabs(pressure: MemoryPressure = .normal) {
-        prepareForSleep()
-        let archived = core.archiveByPolicy()
-        destroyViews(archived)
-        let sleepers = core.collectSleepers(pressure: pressure)
-        sleepers.forEach(destroyView)
-        let freezers = core.collectFreezers()
-        for id in freezers { keeper(of: id).views[id]?.setFrozen(true) }
-        if !archived.isEmpty || !sleepers.isEmpty || !freezers.isEmpty { setNeedsRefresh() }
-        for store in Self.open.allObjects {
-            for (id, view) in store.views where !store.isVisiblePane(id) { view.probeMedia() }
-        }
-        updateCleanupOffer()
-        if pressure == .normal { enforceMemoryLimit() }
     }
 }
 
