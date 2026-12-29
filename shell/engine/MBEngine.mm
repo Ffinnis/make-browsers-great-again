@@ -293,15 +293,38 @@ NSString* MediaResource(NSString* name) {
               : nil;
 }
 
+bool HasHardwareH264Encoder() {
+  CFMutableDictionaryRef spec = CFDictionaryCreateMutable(
+      kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  if (!spec) {
+    return false;
+  }
+  CFDictionarySetValue(
+      spec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+      kCFBooleanTrue);
+  VTCompressionSessionRef session = nullptr;
+  OSStatus status = VTCompressionSessionCreate(
+      kCFAllocatorDefault, 320, 180, kCMVideoCodecType_H264, spec, nullptr,
+      nullptr, nullptr, nullptr, &session);
+  CFRelease(spec);
+  if (session) {
+    VTCompressionSessionInvalidate(session);
+    CFRelease(session);
+  }
+  return status == noErr;
+}
+
 std::string HardwareVideoCapabilitiesPrefix() {
   static const std::string prefix = [] {
     VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
     VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1);
     bool vp9 = VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9);
     bool av1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
+    bool h264_enc = HasHardwareH264Encoder();
     return std::string("globalThis.__mbgaHwVideo={vp9:") +
            (vp9 ? "true" : "false") + ",av1:" + (av1 ? "true" : "false") +
-           "};\n";
+           ",h264Enc:" + (h264_enc ? "true" : "false") + "};\n";
   }();
   return prefix;
 }
@@ -1343,6 +1366,7 @@ class BrowserApp : public CefApp, public CefBrowserProcessHandler {
         "RestrictThreadPoolInBackground,"
         "IsolatesPriorityBestEffortWhenHidden,"
         "SingleVideoFrameRateThrottling,VideoToolboxCompressedPixelFormats,"
+        "VTVideoEncodeAcceleratorOpaqueSharedImageEncode,"
         "CADisplayLinkInBrowser,ClearCanvasResourcesInBackground,"
         "Canvas2DHibernation,HideDelegatedFrameHostMac,"
         "AudioOutputControllerRequestBeforeRead,"

@@ -444,3 +444,21 @@ pub unsafe extern "C" fn mm_video_external(h: *mut Converter) -> u32 {
     // SAFETY: JS passes the live handle `mm_create` gave it.
     unsafe { conv(h) }.map_or(0, |c| u32::from(c.video_external()))
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn mm_video_has_bframes(h: *mut Converter) -> u32 {
+    // SAFETY: JS passes the live handle `mm_create` gave it.
+    unsafe { conv(h) }.map_or(0, |c| u32::from(c.video_has_bframes()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mm_video_display_width(h: *mut Converter) -> u32 {
+    // SAFETY: JS passes the live handle `mm_create` gave it.
+    unsafe { conv(h) }.and_then(|c| c.natural()).map_or(0, |(w, _)| w)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mm_video_display_height(h: *mut Converter) -> u32 {
+    // SAFETY: JS passes the live handle `mm_create` gave it.
+    unsafe { conv(h) }.and_then(|c| c.natural()).map_or(0, |(_, h)| h)
+}

@@ -269,6 +269,13 @@ pub enum VideoMode {
     External,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum VideoOrder {
+    #[default]
+    InOrder,
+    Reordered,
+}
+
 #[derive(Default)]
 pub struct Converter {
     progressive: bool,
@@ -303,6 +310,7 @@ pub struct Converter {
     pub natural_out: Option<Natural>,
     pub duration_secs: Option<f64>,
     video_mode: VideoMode,
+    video_order: VideoOrder,
     seek: Seek,
     pub need: Option<u64>,
 }
@@ -447,6 +455,10 @@ impl Converter {
 
     pub fn video_external(&self) -> bool {
         self.video_mode == VideoMode::External
+    }
+
+    pub fn video_has_bframes(&self) -> bool {
+        self.video_order == VideoOrder::Reordered
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
@@ -807,6 +819,13 @@ impl Converter {
     }
 
     fn write_init(&mut self, held: bool) -> Result<()> {
+        if self.video.values().all(|v| v.natural.is_none()) {
+            let first = self.streams.iter().find(|s| s.track.is_video()).map(|s| (s.track.id, s.track.natural()));
+            if let Some((id, Some((width, height)))) = first {
+                self.natural_out = Some(Natural { width, height, at: None, seq: self.seq });
+                self.video.entry(id).or_default().natural = Some((width, height));
+            }
+        }
         let external = self.video_external();
         if !self.streams.iter().any(|s| !external || !s.track.is_video()) {
             self.pending_ftyp = None;
@@ -823,13 +842,6 @@ impl Converter {
         self.out_init.clone_from(&self.out_ftyp);
         self.out_init.extend_from_slice(&moov);
         self.emit(held, &moov, true);
-        if self.video.values().all(|v| v.natural.is_none()) {
-            let first = self.streams.iter().find(|s| s.track.is_video()).map(|s| (s.track.id, s.track.natural()));
-            if let Some((id, Some((width, height)))) = first {
-                self.natural_out = Some(Natural { width, height, at: None, seq: self.seq });
-                self.video.entry(id).or_default().natural = Some((width, height));
-            }
-        }
         Ok(())
     }
 
@@ -1070,6 +1082,9 @@ impl Converter {
             self.moov = body.to_vec();
         }
         self.mime = mime;
+        if let Some(dur) = init::moov_duration(body) {
+            self.duration_secs = Some(dur);
+        }
         self.moov_progressive = false;
         self.write_init(false)?;
         self.reinit = false;
@@ -1218,7 +1233,22 @@ impl Converter {
             .zip(&tables)
             .map(|(t, s)| s.samples.last().map_or(0.0, |s| s.end_time() / f64::from(t.timescale)))
             .fold(0.0, f64::max);
-        self.duration_secs = (end > 0.0 && end.is_finite()).then_some(end);
+        self.duration_secs = (end > 0.0 && end.is_finite()).then_some(end).or_else(|| init::moov_duration(&moov));
+        let reordered = tracks.iter().zip(&tables).any(|(t, tbl)| {
+            if !t.is_video() {
+                return false;
+            }
+            let mut prev = i64::MIN;
+            for s in &tbl.samples {
+                let pts = s.dts.saturating_add(s.cto);
+                if pts < prev {
+                    return true;
+                }
+                prev = pts;
+            }
+            false
+        });
+        self.video_order = if reordered { VideoOrder::Reordered } else { VideoOrder::InOrder };
         let video = tracks.iter().zip(&tables).find(|(t, _)| t.is_video()).map(|(t, s)| (&s.samples[..], t.timescale));
         let cuts = Cuts::new(video, end);
         let mut ftyp = Writer::new();

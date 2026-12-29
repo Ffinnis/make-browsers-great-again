@@ -159,6 +159,9 @@ class Stream {
     this.wcForced = false;
     this.wcActive = false;
     this.wcChunks = [];
+    this.wcPending = null;
+    this.wcGop = [];
+    this.wcGopBytes = 0;
     this.wcSeq = 0;
     this.wcSeenBFrames = false;
     this.wcLastPts = -Infinity;
@@ -186,6 +189,9 @@ class Stream {
         this.wcForced = !this.progressive && this.wc;
         this.wcActive = false;
         this.wcChunks = [];
+        this.wcPending = null;
+        this.wcGop = [];
+        this.wcGopBytes = 0;
         this.wcSeq = 0;
         this.wcSeenBFrames = false;
         this.wcLastPts = -Infinity;
@@ -206,6 +212,9 @@ class Stream {
       case 'reset':
         if (this.h) this.ex.mm_reset(this.h);
         this.wcChunks = [];
+        this.wcPending = null;
+        this.wcGop = [];
+        this.wcGopBytes = 0;
         this.wcSeenBFrames = false;
         this.wcLastPts = -Infinity;
         this.wcLastEmitPts = -Infinity;
@@ -271,6 +280,9 @@ class Stream {
     clearTimeout(this.restTimer);
     this.restTimer = 0;
     this.wcChunks = [];
+    this.wcPending = null;
+    this.wcGop = [];
+    this.wcGopBytes = 0;
     this.drop();
     this.closeCodecs();
   }
@@ -336,6 +348,7 @@ class Stream {
           if (v.error) throw v.error;
           this.ex.mm_flushed(this.h, track);
         }
+        this.flushWcPending();
         if (this.ex.mm_write(this.h) < 0) throw new ModuleError(this.string('error'));
       }
       this.reply(msg);
@@ -488,6 +501,10 @@ class Stream {
   }
 
   fail(msg, e) {
+    this.wcChunks = [];
+    this.wcPending = null;
+    this.wcGop = [];
+    this.wcGopBytes = 0;
     if (e instanceof WebAssembly.RuntimeError) {
       this.ex = null;
       this.h = 0;
@@ -532,6 +549,24 @@ class Stream {
     this.init = this.copy(this.ex.mm_init_ptr(this.h), this.ex.mm_init_len(this.h));
   }
 
+  pushWcChunk(chunk) {
+    if (this.wcPending) {
+      const gap = chunk.timestamp - this.wcPending.timestamp;
+      if (gap > this.wcPending.duration && gap <= this.wcPending.duration * 8) {
+        this.wcPending.duration = gap;
+      }
+      this.wcChunks.push(this.wcPending);
+    }
+    this.wcPending = chunk;
+  }
+
+  flushWcPending() {
+    if (this.wcPending) {
+      this.wcChunks.push(this.wcPending);
+      this.wcPending = null;
+    }
+  }
+
   checkWebCodecs(mime) {
     if (!this.wc || this.wcActive) return;
     if (this.wcForced) {
@@ -542,17 +577,26 @@ class Stream {
       this.wcActive = true;
       const w = this.ex.mm_video_width(this.h);
       const h = this.ex.mm_video_height(this.h);
+      const dw = this.ex.mm_video_display_width(this.h) || w;
+      const dh = this.ex.mm_video_display_height(this.h) || h;
       if (w > 0 && h > 0 && !this.wcConfig) {
-        this.wcConfig = { codec: this.avcCodecFor(w, h), codedWidth: w, codedHeight: h };
+        this.wcConfig = {
+          codec: this.avcCodecFor(w, h),
+          codedWidth: w,
+          codedHeight: h,
+          displayAspectWidth: dw,
+          displayAspectHeight: dh,
+        };
       }
     }
   }
 
   avcCodecFor(width, height) {
-    const pixels = width * height;
-    if (pixels <= 921600) return 'avc1.64001f';
-    if (pixels <= 2088960) return 'avc1.640028';
-    return 'avc1.640033';
+    const mbs = Math.ceil(width / 16) * Math.ceil(height / 16);
+    if (mbs <= 3600) return 'avc1.64001f';
+    if (mbs <= 8192) return 'avc1.640028';
+    if (mbs <= 36864) return 'avc1.640033';
+    return 'avc1.640034';
   }
 
   async runJob() {
@@ -585,26 +629,36 @@ class Stream {
       const v = this.video.get(track);
       if (v) {
         if (v.decoder.state === 'configured') await within(v.decoder.flush(), 'decoding');
-        if (v.encoder && v.encoder.state === 'configured') await within(v.encoder.flush(), 'encoding');
+        if (v.encoder && v.encoder.state === 'configured') {
+          await within(v.encoder.flush(), 'encoding');
+          v.avcNeedsKey = true;
+        }
         if (v.error) throw v.error;
       }
+      this.flushWcPending();
       this.ex.mm_flushed(this.h, track);
       return;
     }
     const codec = 'avc1.' + samples[0].codec.toString(16).padStart(6, '0');
+    let replayGop = null;
     if (this.wcActive) {
       this.wcEditUs = this.ex.mm_video_edit_us(this.h) || 0;
       const w = this.ex.mm_video_width(this.h) || 640;
       const h = this.ex.mm_video_height(this.h) || 360;
-      this.wcConfig = { codec, codedWidth: w, codedHeight: h };
+      const dw = this.ex.mm_video_display_width(this.h) || w;
+      const dh = this.ex.mm_video_display_height(this.h) || h;
+      this.wcConfig = { codec, codedWidth: w, codedHeight: h, displayAspectWidth: dw, displayAspectHeight: dh };
       const firstReal = samples.find((s) => !(s.flags & DECODE_ONLY));
       const startsWithKey = !!(firstReal && (firstReal.flags & KEY));
       if (startsWithKey) {
-        this.wcSeenBFrames = false;
+        this.flushWcPending();
+        this.wcSeenBFrames = !!this.ex.mm_video_has_bframes(this.h);
         this.wcLastPts = -Infinity;
         this.wcLastEmitPts = -Infinity;
+        this.wcGop = [];
+        this.wcGopBytes = 0;
       }
-      let reordered = this.wcSeenBFrames;
+      let reordered = this.wcSeenBFrames || !!this.ex.mm_video_has_bframes(this.h);
       if (!reordered) {
         let prev = this.wcLastPts;
         for (const s of samples) {
@@ -624,23 +678,41 @@ class Stream {
         for (const s of samples) {
           const ts = Math.round(s.timestamp - this.wcEditUs);
           const isKey = !!(s.flags & KEY);
+          if (isKey) {
+            this.wcGop = [];
+            this.wcGopBytes = 0;
+          }
           this.wcLastPts = s.timestamp;
+          const dur = Math.max(1, Math.round(s.duration || 33333));
+          const copyBytes = this.copy(base + s.offset, s.len);
+          if (this.wcGop.length < 300 && this.wcGopBytes + copyBytes.byteLength <= 16 << 20) {
+            this.wcGop.push({
+              type: isKey ? 'key' : 'delta',
+              timestamp: s.timestamp,
+              duration: dur,
+              data: copyBytes.slice(),
+            });
+            this.wcGopBytes += copyBytes.byteLength;
+          }
           if (ts < 0) continue;
           if (!isKey && ts <= this.wcLastEmitPts) continue;
           this.wcLastEmitPts = ts;
-          const dur = Math.max(1, Math.round(s.duration || 33333));
-          const buf = this.copy(base + s.offset, s.len);
-          this.wcChunks.push({
+          this.pushWcChunk({
             type: isKey ? 'key' : 'delta',
             timestamp: ts,
             duration: dur,
-            data: buf.buffer,
+            data: copyBytes.buffer,
             seq: this.wcSeq,
           });
         }
         this.ex.mm_passthrough_done(this.h, track);
         return;
       }
+      if (!this.wcSeenBFrames && !startsWithKey && this.wcGop.length) {
+        replayGop = this.wcGop;
+      }
+      this.wcGop = [];
+      this.wcGopBytes = 0;
       this.wcSeenBFrames = true;
     }
     const v = this.track(track);
@@ -675,6 +747,15 @@ class Stream {
     }
     v.bitrate = samples[0].bitrate;
     v.framerate = samples[0].duration > 0 ? Math.min(240, Math.max(1, 1e6 / samples[0].duration)) : 30;
+    if (replayGop) {
+      v.wcSkipThroughPts = this.wcLastPts;
+      for (const g of replayGop) {
+        await this.room(v);
+        if (v.error) throw v.error;
+        v.decoder.decode(new EncodedVideoChunk(g));
+        v.active = performance.now();
+      }
+    }
     let flush = false;
     for (const s of samples) {
       await this.room(v);
@@ -725,6 +806,7 @@ class Stream {
       keys: [],
       wcSeqByTs: new Map(),
       wcDurByTs: new Map(),
+      wcSkipThroughPts: -Infinity,
       lastAvcSeq: -1,
       avcNeedsKey: true,
       active: 0,
@@ -778,6 +860,9 @@ class Stream {
         stats.dropped++;
         return;
       }
+      if (this.wcActive && ts <= v.wcSkipThroughPts) {
+        return;
+      }
       while (v.keys.length && v.keys[0] < ts) v.keys.shift();
       const slot = this.capped(v, ts);
       const skip = slot < 0;
@@ -826,7 +911,7 @@ class Stream {
       const resized = !v.config || v.config.width !== config.width || v.config.height !== config.height;
       const codec = this.avcCodecFor(config.width, config.height);
       const bitrate = Math.round(
-        Math.min(40e6, Math.max(this.bitrate(v, config) * 1.5, config.width * config.height * 2.5, 500e3))
+        Math.min(40e6, Math.max(this.bitrate(v, config) * 1.5, config.width * config.height * 1.2, 400e3))
       );
       v.encoder.configure({
         codec,
@@ -864,7 +949,7 @@ class Stream {
       this.wcLastEmitPts = ts;
       const buf = new Uint8Array(chunk.byteLength);
       chunk.copyTo(buf);
-      this.wcChunks.push({
+      this.pushWcChunk({
         type: isKey ? 'key' : 'delta',
         timestamp: ts,
         duration: dur,

@@ -36,10 +36,11 @@
       delete SB.appendEncodedChunks;
     } catch (e) {}
   }
-  var hasWebCodecsMSE = typeof nativeAppendEncodedChunks === 'function' && typeof G.EncodedVideoChunk === 'function';
   var VP9 = 'vp09.00.41.08';
   var FLAC = 'flac';
   var LOOKAHEAD = 20;
+  var LOOKAHEAD_INIT = 4;
+  var LOOKAHEAD_BURST = 10;
   var LOOKAHEAD_MAX = 60;
   var LOOKAHEAD_SHORT = 5;
   var DEFER_MAX = 10000;
@@ -205,6 +206,8 @@
       delete G.__mbgaHwVideo;
     } catch (e) {}
   }
+  var hasWebCodecsMSE = typeof nativeAppendEncodedChunks === 'function' &&
+    typeof G.EncodedVideoChunk === 'function' && (!hwVideo || hwVideo.h264Enc !== false);
   var youtube = /^https?:\/\/(?:[\w-]+\.)*youtube(?:-nocookie)?\.com(?::\d+)?$/i.test(G.origin) &&
     nativeSupports('video/webm; codecs="vp9"');
   var preferVP9 = !!(hwVideo && hwVideo.vp9 && !hwVideo.av1 && nativeSupports('video/webm; codecs="vp9"'));
@@ -1769,14 +1772,32 @@
       if (st.wc) {
         if (convertible(type) && isVideoOnlyAvc(type)) {
           reopen(st);
-          st.size = null;
-          post({ type: 'open', sb: st.id, mime: type, webcodecs: true });
-          sizeFor(st);
+          var openNext = { wcReopen: type };
+          if (st.held && !st.drain) {
+            drainNow(st, openNext);
+          } else if (st.drain && !st.drain.received) {
+            st.drain.changes.push(openNext);
+          } else {
+            st.size = null;
+            post({ type: 'open', sb: st.id, mime: type, webcodecs: true });
+            sizeFor(st);
+          }
           pump(st);
           return;
         }
-        throw new DOMException('Failed to execute \'changeType\' on \'SourceBuffer\': Changing to the type ' +
-                               'provided (\'' + String(type) + '\') is not supported.', 'NotSupportedError');
+        checkType(type);
+        try {
+          original.call(self, String(type));
+        } catch (e) {
+          throw new DOMException('Failed to execute \'changeType\' on \'SourceBuffer\': Changing to the type ' +
+                                 'provided (\'' + String(type) + '\') is not supported.', 'NotSupportedError');
+        }
+        reopen(st);
+        st.wc = false;
+        st.raw = true;
+        post({ type: 'close', sb: st.id });
+        pump(st);
+        return;
       }
       var raw = !convertible(type);
       if (raw) {
@@ -2111,6 +2132,13 @@
       var seq = data.natural.seq;
       naturalFor(st, data.natural, (seq !== undefined && st.snaps.get(seq)) || snap);
     }
+    if (st.wc && typeof data.duration === 'number' && isFinite(data.duration) && data.duration > 0) {
+      try {
+        if (readyState(st.ms) === 'open' && !anyUpdating(st.ms) && !(isFinite(st.ms.duration) && st.ms.duration > 0)) {
+          st.ms.duration = data.duration;
+        }
+      } catch (e) {}
+    }
     takeHeld(st, data.held);
     if (data.chunks && data.chunks.length) {
       st.chunks.push({ encoded: data.chunks, snap: snap, seq: mine ? op.seq : st.lastSeq, range: data.range || null });
@@ -2211,8 +2239,14 @@
       }
       return;
     }
-    while (st.chunks.length && (st.chunks[0].change || st.chunks[0].remove)) {
+    while (st.chunks.length && (st.chunks[0].change || st.chunks[0].remove || st.chunks[0].wcReopen)) {
       var next = st.chunks.shift();
+      if (next.wcReopen) {
+        st.size = null;
+        post({ type: 'open', sb: st.id, mime: next.wcReopen, webcodecs: true });
+        sizeFor(st);
+        continue;
+      }
       if (next.remove) {
         try {
           native.remove.call(st.sb, next.remove[0], next.remove[1]);
@@ -2333,7 +2367,7 @@
     if (source && source.eos && waited >= (playing ? 4 : 1) * QUOTA_WAIT) {
       debug('MBGA could not convert video: no room for the end of it');
       st.chunks = st.chunks.filter(function (chunk) {
-        return chunk.change || chunk.remove;
+        return chunk.change || chunk.remove || chunk.wcReopen;
       });
       st.carry = false;
       st.quota = 0;
@@ -2605,8 +2639,16 @@
         }
         reopen(st);
         if (readyState(st.ms) === 'ended' && !busy(st)) {
-          original.call(self, new ArrayBuffer(0));
-          st.reopening = true;
+          if (st.wc) {
+            native.timestampOffset.set.call(self, native.timestampOffset.get.call(self));
+          } else {
+            original.call(self, new ArrayBuffer(0));
+            st.reopening = true;
+          }
+        }
+        if (st.carry && st.chunks.length && st.chunks[0].encoded && !busy(st)) {
+          throw new DOMException('The SourceBuffer is full, and cannot free space to append additional buffers.',
+                                 'QuotaExceededError');
         }
         if (st.carry && st.chunks.length && st.chunks[0].bytes && !busy(st)) {
           var chunk = st.chunks[0];
@@ -2671,7 +2713,7 @@
         }
         endOp(st);
         var keep = st.chunks.filter(function (chunk) {
-          return chunk.change || chunk.remove || chunk.seq !== aborted;
+          return chunk.change || chunk.remove || chunk.wcReopen || chunk.seq !== aborted;
         }).concat(st.drain && !st.drain.received ? st.drain.changes : []);
         var carry = st.carry;
         dropOutput(st);
@@ -2680,7 +2722,7 @@
         st.chunks = keep;
         st.current = keepCurrent ? current : null;
         st.carry = carry && keep.some(function (chunk) {
-          return chunk.bytes;
+          return chunk.bytes || chunk.encoded;
         });
         st.page.appendWindowStart = 0;
         st.page.appendWindowEnd = Infinity;
@@ -3082,6 +3124,8 @@
       }
       job.out = [];
       job.vout = [];
+      clearTimer(job.retryTimer);
+      job.retryTimer = 0;
       job.sb = null;
       job.vsb = null;
       job.vbusy = false;
@@ -3125,7 +3169,8 @@
         el: el, url: url, src: element.src.get.call(el), attribute: nativeGetAttribute.call(el, 'src'),
         source: source, time: el.currentTime, rate: el.playbackRate, abort: new AbortController(),
         fetch: null, id: 0, sent: 0, received: 0, out: [], vout: [], ms: null, sb: null, vsb: null,
-        vbusy: false, wc: false, wcConfig: null, audioMime: null, duration: NaN,
+        vbusy: false, wc: false, wcConfig: null, audioMime: null, duration: NaN, retryTimer: 0,
+        lookahead: LOOKAHEAD_INIT,
         blob: null, read: false, drained: false, failed: false, done: false, swapped: false, wake: null,
         mime: null, ready: null, resolve: null, size: null, natural: null, opened: false, reached: 0,
         windowStart: 0, offset: 0, ranges: null, unwatch: null, keepalive: 0,
@@ -3322,7 +3367,8 @@
             }
           }
         }
-        var lookahead = capped(job.el) ? LOOKAHEAD_SHORT : LOOKAHEAD;
+        var targetLookahead = job.el.currentTime > 3 ? Math.max(job.lookahead, LOOKAHEAD_BURST) : job.lookahead;
+        var lookahead = capped(job.el) ? Math.min(targetLookahead, LOOKAHEAD_SHORT) : targetLookahead;
         if (job.done || (job.sent - job.received < 2 && job.out.length < 4 && job.vout.length < 4 && buffered < lookahead)) {
           resolve();
           return;
@@ -3441,6 +3487,11 @@
       el.addEventListener('seeking', function () {
         seeked(job);
       }, { signal: signal });
+      el.addEventListener('waiting', function () {
+        job.lookahead = Math.min(LOOKAHEAD, job.lookahead + 6);
+        feed(job);
+        wake(job);
+      }, { signal: signal });
       ['timeupdate', 'seeking', 'play'].forEach(function (name) {
         el.addEventListener(name, function () {
           feed(job);
@@ -3490,9 +3541,9 @@
           job.vbusy = false;
           if (e.name !== 'QuotaExceededError') {
             giveUp(job);
-          } else if (job.el.currentTime > 10) {
+          } else {
             job.vout.unshift(batch);
-            vsb.remove(0, job.el.currentTime - 5);
+            retryProgressive(job, vsb);
           }
           return;
         }
@@ -3512,11 +3563,9 @@
           if (job.done) {
             return;
           }
-          if (e && e.name === 'QuotaExceededError' && job.el.currentTime > 10) {
+          if (e && e.name === 'QuotaExceededError') {
             job.vout.unshift(batch);
-            try {
-              vsb.remove(0, job.el.currentTime - 5);
-            } catch (err) {}
+            retryProgressive(job, vsb);
           } else {
             giveUp(job);
           }
@@ -3532,8 +3581,8 @@
         } catch (e) {
           if (e.name !== 'QuotaExceededError') {
             giveUp(job);
-          } else if (job.el.currentTime > 10) {
-            sb.remove(0, job.el.currentTime - 5);
+          } else {
+            retryProgressive(job, sb);
           }
         }
         return;
@@ -3559,6 +3608,21 @@
       try {
         native.endOfStream.call(ms);
       } catch (e) {}
+    }
+
+    function retryProgressive(job, target) {
+      if (job.el.currentTime > 10) {
+        try {
+          target.remove(0, job.el.currentTime - 5);
+          return;
+        } catch (e) {}
+      }
+      if (!job.retryTimer) {
+        job.retryTimer = setTimer(function () {
+          job.retryTimer = 0;
+          feed(job);
+        }, RETRY);
+      }
     }
   }
 })();

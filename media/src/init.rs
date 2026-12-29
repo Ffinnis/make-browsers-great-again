@@ -103,6 +103,35 @@ pub fn parse_moov(moov: &[u8]) -> Result<Vec<Track>> {
     Ok(tracks)
 }
 
+pub fn moov_duration(moov: &[u8]) -> Option<f64> {
+    let mvhd = child(moov, *b"mvhd").ok()??;
+    let mut r = Reader::new(mvhd);
+    let (version, _) = r.full_header().ok()?;
+    let (timescale, mut duration) = if version == 1 {
+        r.skip(16).ok()?;
+        let ts = r.u32().ok()?;
+        let dur = r.u64().ok()?;
+        (ts, if dur == u64::MAX { 0 } else { dur })
+    } else {
+        r.skip(8).ok()?;
+        let ts = r.u32().ok()?;
+        let dur = r.u32().ok()?;
+        (ts, if dur == u32::MAX { 0 } else { u64::from(dur) })
+    };
+    if timescale == 0 {
+        return None;
+    }
+    if duration == 0 {
+        if let Ok(Some(mehd)) = path(moov, &[b"mvex", b"mehd"]) {
+            let mut mr = Reader::new(mehd);
+            if let Ok((mv, _)) = mr.full_header() {
+                duration = if mv == 1 { mr.u64().unwrap_or(0) } else { u64::from(mr.u32().unwrap_or(0)) };
+            }
+        }
+    }
+    (duration > 0).then(|| duration as f64 / f64::from(timescale))
+}
+
 pub fn parse_progressive(moov: &[u8]) -> Result<Vec<(Track, &[u8])>> {
     let mut out = Vec::new();
     let mut lost_video = false;
