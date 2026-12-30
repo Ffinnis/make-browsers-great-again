@@ -355,7 +355,6 @@ typedef void (^MBExtensionBridge)(NSString* profilePath,
 - (void)runScript:(NSString*)script;
 - (void)runScript:(NSString*)script inFrame:(NSString*)frameID;
 - (void)probeMedia;
-- (void)setMediaPaused:(BOOL)paused;
 @property(nonatomic, readonly) BOOL inPictureInPicture;
 - (void)setDocumentPictureInPictureActive:(BOOL)active;
 - (void)togglePictureInPicture:(void (^_Nullable)(BOOL active))completion

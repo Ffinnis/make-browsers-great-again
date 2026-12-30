@@ -4,7 +4,7 @@ let sidebarRowHeight: CGFloat = 30
 
 struct TabRowData: Equatable {
     let tab: TabInfo
-    let active, splitPeer, inSplit, pinned, inLittleWindow, inPictureInPicture, mediaPaused: Bool
+    let active, splitPeer, inSplit, pinned, inLittleWindow, inPictureInPicture: Bool
     let depth: Int
 }
 
@@ -188,7 +188,7 @@ final class SpacePageView: FlippedView, NSTableViewDataSource, NSTableViewDelega
         func data(_ tab: TabInfo, depth: Int, pinned: Bool) -> TabRowData {
             TabRowData(tab: tab, active: space.activeTab == tab.id, splitPeer: space.activeTab != tab.id && peers.contains(tab.id),
                        inSplit: store.isInSplit(tab.id, in: space), pinned: pinned, inLittleWindow: store.isInLittleWindow(tab.id),
-                       inPictureInPicture: store.isInPictureInPicture(tab.id), mediaPaused: store.pausedMediaTab == tab.id, depth: depth)
+                       inPictureInPicture: store.isInPictureInPicture(tab.id), depth: depth)
         }
         for row in space.pinned {
             if let tab = row.tab {
@@ -596,7 +596,7 @@ final class TabCellView: NSTableCellView, HoverAware {
         close.setVisible(showClose, animated: animated)
         badge.setVisible(!showClose && data.badgeIndicator != nil, animated: animated)
         equalizer.isHidden = !data.tab.audible && !data.tab.muted
-        equalizer.playing = data.tab.audible && !data.mediaPaused && !data.tab.muted
+        equalizer.playing = data.tab.audible && !data.tab.muted
         equalizer.showMuted(data.tab.muted)
         needsLayout = true
         effectiveAppearance.performAsCurrentDrawingAppearance {

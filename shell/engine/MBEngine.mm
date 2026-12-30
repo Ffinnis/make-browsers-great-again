@@ -270,13 +270,6 @@ constexpr char kAutoPiPScript[] =
     "return 'entered';}catch(e){"
     "return 'none';}})()";
 
-constexpr char kPauseMediaScript[] =
-    "(function(){document.querySelectorAll('video,audio').forEach(function(m){"
-    "if(!m.paused){m.dataset.mbgaPaused='1';m.pause();}});})();";
-constexpr char kResumeMediaScript[] =
-    "(function(){document.querySelectorAll('[data-mbga-paused]').forEach("
-    "function(m){delete m.dataset.mbgaPaused;m.play();});})();";
-
 constexpr char kCodecRequest[] = "__mbga_codec";
 constexpr char kCodecFramePrefix[] = "__mbga_codec_frame:";
 constexpr char kMediaWorkersRequest[] = "__mbga_media_workers";
@@ -5597,13 +5590,6 @@ class CookieKeys : public CefCookieVisitor {
   if (auto main =
           _browser && !_capturing ? _browser->GetMainFrame() : nullptr) {
     main->ExecuteJavaScript(kMediaProbeScript, "", 0);
-  }
-}
-
-- (void)setMediaPaused:(BOOL)paused {
-  if (auto main = _browser ? _browser->GetMainFrame() : nullptr) {
-    main->ExecuteJavaScript(paused ? kPauseMediaScript : kResumeMediaScript, "",
-                            0);
   }
 }
 

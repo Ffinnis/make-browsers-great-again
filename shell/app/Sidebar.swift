@@ -7,7 +7,6 @@ final class SidebarView: FlippedView {
     private let address: AddressPillView
     private let favorites: FavoritesGridView
     private let pager: SpacePagerView
-    private let player: MiniPlayerView
     private let updateCard = UpdateCardView()
     private let bottom: SidebarBottomBar
     private var shownSpace: UInt64
@@ -18,13 +17,11 @@ final class SidebarView: FlippedView {
         address = AddressPillView(store: store)
         favorites = FavoritesGridView(store: store)
         pager = SpacePagerView(store: store)
-        player = MiniPlayerView(store: store)
         bottom = SidebarBottomBar(store: store)
         shownSpace = store.snapshot.activeSpace
         super.init(frame: .zero)
         registerForDraggedTypes([.URL, .fileURL])
-        for view in [toolbar, address, favorites, pager, player, updateCard, bottom] as [NSView] { addSubview(view) }
-        player.isHidden = store.mediaTab == nil
+        for view in [toolbar, address, favorites, pager, updateCard, bottom] as [NSView] { addSubview(view) }
         updateCard.isHidden = Self.readyUpdate == nil
         if let version = Self.readyUpdate { updateCard.update(version: version) }
         store.pager.sidebar = self
@@ -52,7 +49,6 @@ final class SidebarView: FlippedView {
             pager.update(animation: store.snapshotAnimation)
             bottom.update()
             address.update()
-            updatePlayer()
             needsLayout = true
             if switched {
                 Motion.instantly {
@@ -71,7 +67,6 @@ final class SidebarView: FlippedView {
         case .blocked:
             address.update()
         case .media:
-            updatePlayer()
             pager.refreshDecorations()
         case .update:
             refreshUpdateCard()
@@ -87,24 +82,6 @@ final class SidebarView: FlippedView {
             Motion.animate(Motion.quick) { layoutSubtreeIfNeeded() }
         default:
             break
-        }
-    }
-
-    private func updatePlayer() {
-        let media = store.mediaTab
-        player.update(media)
-        let visible = media != nil
-        guard visible == player.isHidden else { return }
-        player.isHidden = false
-        player.alphaValue = visible ? 0 : 1
-        Motion.animate(Motion.settle) {
-            player.animator().alphaValue = visible ? 1 : 0
-            needsLayout = true
-            layoutSubtreeIfNeeded()
-        } completion: { [weak self] in
-            guard let self else { return }
-            player.isHidden = store.mediaTab == nil
-            needsLayout = true
         }
     }
 
@@ -146,10 +123,6 @@ final class SidebarView: FlippedView {
         var listBottom = bottomY - 10
         if Self.readyUpdate != nil || !updateCard.isHidden {
             updateCard.frame = NSRect(x: 10, y: listBottom - 46, width: width, height: 46)
-            listBottom -= 46 + 10
-        }
-        if store.mediaTab != nil || !player.isHidden {
-            player.frame = NSRect(x: 10, y: listBottom - 46, width: width, height: 46)
             listBottom -= 46 + 10
         }
         pager.frame = NSRect(x: 10, y: y, width: width, height: max(listBottom - y, 0))

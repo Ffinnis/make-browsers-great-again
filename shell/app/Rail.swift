@@ -156,7 +156,7 @@ private final class RailTabView: HoverView {
         pipBadge.isHidden = !inPiP
         equalizer.isHidden = inPiP || (!tab.audible && !tab.muted)
         equalizer.showMuted(tab.muted)
-        equalizer.playing = tab.audible && store.pausedMediaTab != tab.id && !tab.muted
+        equalizer.playing = tab.audible && !tab.muted
         toolTip = inPiP ? "\(tab.displayTitle) — Picture in Picture" : tab.displayTitle
         needsDisplay = true
         updateLayer()

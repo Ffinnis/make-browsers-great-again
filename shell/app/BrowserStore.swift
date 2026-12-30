@@ -139,9 +139,6 @@ final class BrowserStore: NSObject {
     private(set) var toast: Toast? {
         didSet { changed(.toast) }
     }
-    private(set) var pausedMediaTab: UInt64? {
-        didSet { changed(.media) }
-    }
     private(set) var cleanupOffer: Int? {
         didSet { if cleanupOffer != oldValue { changed(.cleanup) } }
     }
@@ -375,7 +372,6 @@ final class BrowserStore: NSObject {
         inspectorSessions.removeValue(forKey: id)?.stop()
         passwords.forget(id)
         devStates[id]?.picking = false
-        if pausedMediaTab == id { pausedMediaTab = nil }
         if splits.fullscreenTabID == id {
             splits.fullscreenTabID = nil
             contentFullscreen = false
@@ -731,29 +727,6 @@ final class BrowserStore: NSObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url, forType: .string)
         showToast(Toast(message: "Link copied", symbol: "link"), duration: 1.6)
-    }
-
-    var mediaTab: (tab: TabInfo, space: SpaceInfo)? {
-        var found: (TabInfo, SpaceInfo)?
-        for space in snapshot.spaces {
-            for tab in space.favorites + space.pinned.compactMap(\.tab) + space.today
-                where !isVisiblePane(tab.id) && tab.live && (tab.audible || tab.id == pausedMediaTab || isInPictureInPicture(tab.id))
-                && !Self.open.allObjects.contains(where: { $0.isShowing(tab.id) }) {
-                if tab.id == pausedMediaTab { return (tab, space) }
-                if found == nil { found = (tab, space) }
-            }
-        }
-        return found
-    }
-
-    func toggleMedia(_ tabID: UInt64) {
-        let pause = pausedMediaTab != tabID
-        keeper(of: tabID).views[tabID]?.setMediaPaused(pause)
-        pausedMediaTab = pause ? tabID : nil
-    }
-
-    func dismissMedia() {
-        pausedMediaTab = nil
     }
 
     func activateSpace(_ id: UInt64) {
@@ -1217,7 +1190,6 @@ extension BrowserStore {
                             console: consoleLogs.removeValue(forKey: id), network: networkLogs.removeValue(forKey: id))
         inspectorSessions.removeValue(forKey: id)?.stop()
         passwords.forget(id)
-        if pausedMediaTab == id { pausedMediaTab = nil }
         setNeedsRefresh()
         return tab
     }
