@@ -238,15 +238,25 @@ constexpr char kAutoPiPScript[] =
     "const videos=[];const collect=r=>{for(const el of "
     "r.querySelectorAll('video'))videos.push(el);for(const el of "
     "r.querySelectorAll('*')){if(el.shadowRoot)collect(el.shadowRoot);}};"
-    "for(const d of docs)collect(d);let best=null,bestArea=0;"
-    "for(const v of videos){if(v.disablePictureInPicture||v.paused||v.ended||"
-    "v.readyState<2||v.muted||v.volume<=0||v.videoWidth<160||v.videoHeight<90)"
-    "continue;if(v.loop&&isFinite(v.duration)&&v.duration<=10)continue;"
+    "for(const d of docs)collect(d);let best=null,bestScore=-1;"
+    "for(const v of videos){const autoPaused=v.paused&&v.muted&&"
+    "!!v.__mbgaPlaying&&v.ownerDocument.visibilityState==='hidden';"
+    "if(v.disablePictureInPicture||(v.paused&&!autoPaused)||v.ended||"
+    "v.readyState<1||v.videoWidth<160||v.videoHeight<90)continue;"
+    "const audible=!v.muted&&v.volume>0;"
+    "const shortLoop=v.loop&&isFinite(v.duration)&&v.duration<=10;"
+    "if(!audible&&shortLoop)continue;"
     "const win=v.ownerDocument.defaultView;const "
     "cs=win&&win.getComputedStyle(v);"
     "if(cs&&(cs.display==='none'||cs.visibility==='hidden'))continue;"
     "const r=v.getBoundingClientRect();if(r.width<100||r.height<60)continue;"
-    "const area=r.width*r.height;if(area>bestArea){bestArea=area;best=v;}}"
+    "if(!audible){const inView=!win||(r.bottom>0&&r.right>0&&"
+    "r.top<win.innerHeight&&r.left<win.innerWidth);"
+    "const longEnough=!isFinite(v.duration)||v.duration>10;"
+    "if(!inView||r.width<300||r.height<180||v.videoWidth<320||"
+    "v.videoHeight<180||(!v.controls&&!longEnough))continue;}"
+    "const score=(audible?1e9:0)+Math.min(r.width*r.height,1e8);"
+    "if(score>bestScore){bestScore=score;best=v;}}"
     "if(!best)return 'none';"
     "if(best.getRootNode()!==best.ownerDocument&&!best.__mbgaPip){"
     "best.__mbgaPip=1;best.addEventListener('enterpictureinpicture',()=>"
@@ -255,7 +265,9 @@ constexpr char kAutoPiPScript[] =
     "setTimeout(()=>{const p=!best.paused&&!best.ended;"
     "console.debug('__mbga_pip:'+(best.ownerDocument.pictureInPictureElement?"
     "'1':('0:'+(a&&p?'back':'close'))));},0);});}"
-    "await best.requestPictureInPicture();return 'entered';}catch(e){"
+    "await best.requestPictureInPicture();"
+    "if(best.paused&&best.muted&&best.__mbgaPlaying)best.play().catch(()=>{});"
+    "return 'entered';}catch(e){"
     "return 'none';}})()";
 
 constexpr char kPauseMediaScript[] =
@@ -1151,7 +1163,7 @@ bool IsReservedShortcut(NSEvent* event, unichar& c) {
         {17, 't'}, {13, 'w'}, {37, 'l'}, {12, 'q'}, {18, '1'}, {19, '2'},
         {20, '3'}, {21, '4'}, {23, '5'}, {22, '6'}, {26, '7'}, {28, '8'},
         {25, '9'}, {29, '0'}, {15, 'r'}, {3, 'f'},  {5, 'g'},  {24, '='},
-        {27, '-'}, {33, '['}, {30, ']'}, {34, 'i'}, {38, 'j'}};
+        {27, '-'}, {33, '['}, {30, ']'}, {34, 'i'}, {38, 'j'}, {35, 'p'}};
     auto it = kAnsiKeys.find(event.keyCode);
     if (it == kAnsiKeys.end()) {
       return false;
@@ -1165,7 +1177,7 @@ bool IsReservedShortcut(NSEvent* event, unichar& c) {
   }
   if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
     if (c == '=') c = '+';
-    return c == 'i' || c == 'j' || c == 'r' || c == 'g' || c == '+';
+    return c == 'i' || c == 'j' || c == 'r' || c == 'g' || c == '+' || c == 'p';
   }
   if (!flags && c == NSF12FunctionKey) return true;
   if (flags == NSEventModifierFlagControl ||

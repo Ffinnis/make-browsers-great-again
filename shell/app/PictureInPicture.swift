@@ -18,7 +18,81 @@ enum PiPSettings {
 enum PiPState {
     static var pipTabs: Set<UInt64> = []
     static var autoPiPTab: UInt64?
+    static var autoPiPFromAppDeactivate = false
     static var documentWindow: PiPWindow?
+    private static var observingApp = false
+
+    static func observeAppActivation() {
+        guard !observingApp else { return }
+        observingApp = true
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { handleAppResignActive() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { handleAppBecomeActive() }
+        }
+    }
+
+    private static func handleAppResignActive() {
+        guard PiPSettings.autoPiP, !MBEngine.isQuitting, autoPiPTab == nil else { return }
+        let hasManualPiP = !pipTabs.isEmpty
+        guard !hasManualPiP else { return }
+        let stores = ([BrowserStore.front].compactMap(\.self) + BrowserStore.windows.filter { $0 !== BrowserStore.front })
+            .filter { $0.window?.isVisible == true && $0.window?.isMiniaturized == false }
+        var candidates: [(BrowserStore, UInt64, MBWebView)] = []
+        var seen = Set<UInt64>()
+        for store in stores {
+            for id in store.visiblePaneIDs where seen.insert(id).inserted {
+                guard !store.isInLittleWindow(id),
+                      !store.isInPictureInPicture(id),
+                      store.core.tab(id: id)?.muted != true,
+                      let view = store.views[id]
+                else { continue }
+                candidates.append((store, id, view))
+            }
+        }
+        tryEnterAppDeactivatePiP(candidates, index: 0)
+    }
+
+    private static func tryEnterAppDeactivatePiP(_ candidates: [(BrowserStore, UInt64, MBWebView)], index: Int) {
+        guard index < candidates.count, !NSApp.isActive, !MBEngine.isQuitting, pipTabs.isEmpty else { return }
+        let (store, id, view) = candidates[index]
+        view.enterPictureInPictureAutomatically { entered in
+            MainActor.assumeIsolated {
+                if entered {
+                    if NSApp.isActive, store.isVisiblePane(id) {
+                        view.exitPictureInPicture()
+                    } else {
+                        autoPiPTab = id
+                        autoPiPFromAppDeactivate = true
+                    }
+                } else {
+                    tryEnterAppDeactivatePiP(candidates, index: index + 1)
+                }
+            }
+        }
+    }
+
+    private static func handleAppBecomeActive() {
+        guard autoPiPFromAppDeactivate, let autoID = autoPiPTab else { return }
+        let visible = BrowserStore.windows.contains { $0.window?.isVisible == true && $0.isVisiblePane(autoID) }
+        guard visible else {
+            autoPiPFromAppDeactivate = false
+            return
+        }
+        autoPiPTab = nil
+        autoPiPFromAppDeactivate = false
+        BrowserStore.holder(of: autoID)?.views[autoID]?.exitPictureInPicture()
+    }
+
+    static func clearAutoPiP() {
+        autoPiPTab = nil
+        autoPiPFromAppDeactivate = false
+    }
 
     static func notifyAll() {
         for store in BrowserStore.windows {
@@ -77,7 +151,7 @@ extension BrowserStore {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if active {
-                    PiPState.autoPiPTab = nil
+                    PiPState.clearAutoPiP()
                     PiPState.closeDocumentWindow()
                 } else if fallbackToActive, let pipID = PiPState.pipTabs.first {
                     self.exitPictureInPicture(for: pipID)
@@ -89,7 +163,7 @@ extension BrowserStore {
     }
 
     func exitPictureInPicture(for tabID: UInt64) {
-        if PiPState.autoPiPTab == tabID { PiPState.autoPiPTab = nil }
+        if PiPState.autoPiPTab == tabID { PiPState.clearAutoPiP() }
         PiPState.closeDocumentWindow(for: tabID)
         (Self.holder(of: tabID)?.views[tabID] ?? views[tabID])?.exitPictureInPicture()
     }
@@ -100,6 +174,7 @@ extension BrowserStore {
         }
         if let autoID = PiPState.autoPiPTab, isVisiblePane(autoID) {
             PiPState.autoPiPTab = nil
+            PiPState.autoPiPFromAppDeactivate = false
             (Self.holder(of: autoID)?.views[autoID] ?? views[autoID])?.exitPictureInPicture()
         }
         guard PiPSettings.autoPiP,
@@ -120,6 +195,7 @@ extension BrowserStore {
                     self.views[previous]?.exitPictureInPicture()
                 } else {
                     PiPState.autoPiPTab = previous
+                    PiPState.autoPiPFromAppDeactivate = false
                 }
             }
         }
@@ -132,7 +208,7 @@ extension BrowserStore {
     }
 
     func cleanupPictureInPicture(for tabID: UInt64, view: MBWebView? = nil) {
-        if PiPState.autoPiPTab == tabID { PiPState.autoPiPTab = nil }
+        if PiPState.autoPiPTab == tabID { PiPState.clearAutoPiP() }
         PiPState.closeDocumentWindow(for: tabID)
         if PiPState.pipTabs.remove(tabID) != nil {
             (view ?? views[tabID])?.exitPictureInPicture()
@@ -141,7 +217,7 @@ extension BrowserStore {
     }
 
     func returnFromPictureInPicture(_ tabID: UInt64) {
-        if PiPState.autoPiPTab == tabID { PiPState.autoPiPTab = nil }
+        if PiPState.autoPiPTab == tabID { PiPState.clearAutoPiP() }
         let targetStore = Self.holder(of: tabID) ?? self
         let space = targetStore.spaceID(of: tabID) ?? targetStore.activeSpace.id
         targetStore.select(tabID, in: space)
@@ -164,7 +240,10 @@ extension BrowserStore {
                 }
             } else {
                 PiPState.pipTabs.remove(id)
-                if PiPState.autoPiPTab == id { PiPState.autoPiPTab = nil }
+                if PiPState.autoPiPTab == id {
+                    PiPState.autoPiPTab = nil
+                    PiPState.autoPiPFromAppDeactivate = false
+                }
             }
             PiPState.notifyAll()
         }
@@ -184,7 +263,7 @@ extension BrowserStore {
             guard views[view.tabID] === view else { return false }
             PiPState.closeDocumentWindow()
             PiPState.exitAllVideoPiP()
-            PiPState.autoPiPTab = nil
+            PiPState.clearAutoPiP()
             let space = snapshot.spaces.first { s in
                 s.today.contains { $0.id == view.tabID } || s.pinned.contains { $0.id == view.tabID }
                     || s.favorites.contains { $0.id == view.tabID }
@@ -230,6 +309,7 @@ final class PiPMenuTarget: NSObject, NSMenuItemValidation {
 @MainActor
 extension NSMenu {
     func addingPiPItems() -> NSMenu {
+        PiPState.observeAppActivation()
         guard let view = items.first(where: { $0.title == "View" })?.submenu else { return self }
         let item = NSMenuItem(
             title: "Picture in Picture",

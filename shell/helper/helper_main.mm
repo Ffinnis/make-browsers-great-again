@@ -19,6 +19,13 @@ namespace {
 
 constexpr char kPiPObserverScript[] =
     "(function(){if(window.__mbgaPip)return;window.__mbgaPip=1;"
+    "document.addEventListener('playing',function(e){"
+    "var v=e&&e.target;if(v&&v.tagName==='VIDEO')v.__mbgaPlaying=1;},true);"
+    "['pause','ended'].forEach(function(ev){"
+    "document.addEventListener(ev,function(e){"
+    "var v=e&&e.target;if(v&&v.tagName==='VIDEO'&&"
+    "(ev==='ended'||document.visibilityState==='visible'))v.__mbgaPlaying=0;"
+    "},true);});"
     "document.addEventListener('enterpictureinpicture',function(){"
     "console.debug('__mbga_pip:1');},true);"
     "document.addEventListener('leavepictureinpicture',function(e){"

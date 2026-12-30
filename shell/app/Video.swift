@@ -19,11 +19,11 @@ enum VideoSettings {
         checkbox: (String, @escaping (Bool) -> Void) -> NSButton,
         onRefresh: (@escaping () -> Void) -> Void
     ) -> [[NSView]] {
-        let autoPiP = checkbox("Automatically enter Picture in Picture when switching tabs") { on in
+        let autoPiP = checkbox("Automatically enter Picture in Picture when switching tabs or apps") { on in
             PiPSettings.autoPiP = on
         }
         onRefresh { autoPiP.state = PiPSettings.autoPiP ? .on : .off }
-        let pipAbout = "When you leave a tab that's playing video, it floats over other tabs and returns when you come back."
+        let pipAbout = "When you switch tabs or apps while a video is playing, it floats over other windows and returns when you come back."
         let convert = checkbox("Play H.264 video by converting it") { [store] on in store.setConvertsVideo(on) }
         onRefresh { [store] in convert.state = store.convertsVideo ? .on : .off }
         let about = "Sites like X, Reddit and Twitch send video in a format the engine can't play. "
